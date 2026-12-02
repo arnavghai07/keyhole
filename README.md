@@ -19,3 +19,19 @@ Checks what an AI coding agent inherits in your local environment:
 - **Workspace**: live `.env` files readable by agent file tools
 
 `--json` emits `{"tool","version":"2","findings":[...],"summary":{...}}` for CI and scripting.
+
+## Run an agent with downscoped credentials
+
+    keyhole exec --aws-role arn:aws:iam::123456789012:role/Dev --k8s-sa dev/agent -- claude
+
+`keyhole exec [--profile readonly|elevated] [--aws-role <arn>] [--k8s-sa <ns/sa>] [--k8s-elevated-sa <ns/sa>] [--duration 1h] [--strict] -- <command...>`
+
+- **Ephemeral session**: credentials live in a mode-0700 `keyhole-*` temp dir that is removed when the command exits (including SIGINT/SIGTERM/SIGHUP). `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `KUBECONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG` and `KEYHOLE_SESSION_DIR` point into it.
+- **AWS**: `--aws-role` is assumed via `aws sts assume-role`. With `--profile readonly` (the default), an inline session policy limits the session to `Describe*`/`Get*`/`List*` and explicitly denies secret-bearing reads such as `secretsmanager:GetSecretValue` and `ssm:GetParameter*`. Without `--aws-role` the child gets **no** AWS access: ambient key/profile/container env vars are stripped and IMDS is disabled.
+- **Kubernetes**: `--k8s-sa ns/sa` mints a short-lived token (`kubectl create token`) into a standalone single-context kubeconfig. Without it, the kubeconfig is stripped to the current context only, or is empty with `--strict`.
+- **Filesystem isolation**: `~/.aws`, `~/.kube`, `~/.ssh`, `~/.config/gcloud`, `~/.config/gh` (plus any custom paths named by the ambient env) are hidden with `sandbox-exec` on macOS and `bwrap` on Linux. On Windows only the env-level protections apply; keyhole prints a warning saying so. `--strict` refuses to run without an OS sandbox.
+- **JIT elevation**: from inside the session, `keyhole elevate --reason "..." [--duration 10m]` or the `request_elevation` tool of the `keyhole mcp` stdio server asks the user `[y/N]` on the terminal. On approval, keyhole swaps the credential files in place, and swaps them back when the window closes.
+
+MCP config for the agent (e.g. `.mcp.json`):
+
+    {"mcpServers": {"keyhole": {"command": "keyhole", "args": ["mcp"]}}}

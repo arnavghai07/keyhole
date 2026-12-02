@@ -4,21 +4,44 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/arnavghai07/keyhole/internal/audit"
+	kexec "github.com/arnavghai07/keyhole/internal/exec"
 )
 
-const usage = `Usage: keyhole audit [--json] [workspace-dir]
+const version = "0.2.0"
 
-Read-only audit of credentials and secrets exposed to local AI coding agents.
+const usage = `Usage:
+  keyhole audit [--json] [workspace-dir]
+  keyhole exec [--profile readonly|elevated] [--aws-role <arn>] [--k8s-sa <ns/sa>]
+               [--k8s-elevated-sa <ns/sa>] [--duration 1h] [--strict] -- <command...>
+  keyhole elevate --reason "<why>" [--duration 10m]
+  keyhole mcp
+
+Commands:
+  audit     read-only audit of credentials and secrets exposed to local AI agents
+            (--json emits a machine-readable report, version ` + audit.Version + `)
+  exec      run an agent with ephemeral, downscoped credentials in a sandbox
+  elevate   from inside a keyhole exec session, ask the user for temporary elevation
+  mcp       stdio MCP server exposing the request_elevation tool to the agent
+`
+
+const execUsage = `Usage: keyhole exec [flags] -- <command...>
+
+Runs <command> with ephemeral credentials in a mode-0700 session dir that is
+removed on exit. Ambient AWS/Kubernetes/GitHub/GCP credential env vars are
+stripped and ~/.aws, ~/.kube, ~/.ssh, ~/.config/gcloud and ~/.config/gh are
+hidden by sandbox-exec (macOS) or bubblewrap (Linux) where available.
 
 Flags:
-  --json    emit a machine-readable JSON report (version ` + audit.Version + `)
-  -h        show this help
 `
 
 func main() {
@@ -26,14 +49,31 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "audit" {
-		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-			fmt.Fprint(stdout, usage)
-			return 0
-		}
+	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
+	switch args[0] {
+	case "audit":
+		return runAudit(args, stdout, stderr)
+	case "exec":
+		return runExec(args[1:], stdout, stderr)
+	case "elevate":
+		return runElevate(args[1:], stdout, stderr)
+	case "mcp":
+		return runMCP(stdout, stderr)
+	case "-h", "--help", "help":
+		fmt.Fprint(stdout, usage)
+		return 0
+	case "version", "--version":
+		fmt.Fprintln(stdout, "keyhole", version)
+		return 0
+	}
+	fmt.Fprintf(stderr, "keyhole: unknown command %q\n\n%s", args[0], usage)
+	return 2
+}
+
+func runAudit(args []string, stdout, stderr io.Writer) int {
 
 	jsonOut := false
 	workspace := "."
@@ -67,5 +107,67 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	audit.WriteText(stdout, report)
+	return 0
+}
+
+func runExec(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("keyhole exec", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, execUsage); fs.PrintDefaults() }
+	var o kexec.Options
+	fs.StringVar(&o.Profile, "profile", kexec.ProfileReadOnly, "credential profile: readonly or elevated")
+	fs.StringVar(&o.AWSRole, "aws-role", "", "IAM role ARN to assume (omit for zero AWS access)")
+	fs.StringVar(&o.K8sSA, "k8s-sa", "", "namespace/serviceaccount to mint a short-lived token for")
+	fs.StringVar(&o.K8sElevatedSA, "k8s-elevated-sa", "", "namespace/serviceaccount minted on JIT elevation")
+	fs.DurationVar(&o.Duration, "duration", kexec.DefaultDuration, "lifetime of the session credentials")
+	fs.BoolVar(&o.Strict, "strict", false, "fail closed: empty kubeconfig without --k8s-sa, refuse to run without OS sandbox")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	o.Command = fs.Args()
+	o.Stdin, o.Stdout, o.Stderr = os.Stdin, stdout, stderr
+	return kexec.Run(context.Background(), o)
+}
+
+func runElevate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("keyhole elevate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	reason := fs.String("reason", "", "why elevated access is needed (shown to the user)")
+	dur := fs.Duration("duration", kexec.DefaultElevation, "elevation window (max 1h)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if strings.TrimSpace(*reason) == "" {
+		*reason = strings.Join(fs.Args(), " ")
+	}
+	resp, err := kexec.RequestElevation(os.Getenv("KEYHOLE_SESSION_DIR"),
+		kexec.ElevationRequest{Reason: *reason, Duration: dur.Round(time.Second).String()})
+	if err != nil {
+		fmt.Fprintf(stderr, "keyhole elevate: %v\n", err)
+		return 1
+	}
+	if !resp.OK {
+		fmt.Fprintf(stderr, "keyhole elevate: %s\n", resp.Message)
+		return 1
+	}
+	fmt.Fprintln(stdout, resp.Message)
+	return 0
+}
+
+func runMCP(stdout, stderr io.Writer) int {
+	dir := os.Getenv("KEYHOLE_SESSION_DIR")
+	err := kexec.ServeMCP(os.Stdin, stdout, version, func(r kexec.ElevationRequest) (kexec.ElevationResponse, error) {
+		return kexec.RequestElevation(dir, r)
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "keyhole mcp: %v\n", err)
+		return 1
+	}
 	return 0
 }
