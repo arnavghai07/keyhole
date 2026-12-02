@@ -24,6 +24,7 @@ const usage = `Usage:
   keyhole exec [--profile readonly|elevated] [--aws-role <arn>] [--k8s-sa <ns/sa>]
                [--k8s-elevated-sa <ns/sa>] [--duration 1h] [--strict] -- <command...>
   keyhole elevate --reason "<why>" [--duration 10m]
+  keyhole approve [--session <dir>] <code>
   keyhole mcp
 
 Commands:
@@ -31,6 +32,7 @@ Commands:
             (--json emits a machine-readable report, version ` + audit.Version + `)
   exec      run an agent with ephemeral, downscoped credentials in a sandbox
   elevate   from inside a keyhole exec session, ask the user for temporary elevation
+  approve   from a second terminal, approve a pending elevation with the code from its prompt
   mcp       stdio MCP server exposing the request_elevation tool to the agent
 `
 
@@ -60,6 +62,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runExec(args[1:], stdout, stderr)
 	case "elevate":
 		return runElevate(args[1:], stdout, stderr)
+	case "approve":
+		return runApprove(args[1:], stdout, stderr)
+	case kexec.ShimCommand: // internal: runs inside the Linux sandbox
+		return kexec.RunShim(args[1:])
 	case "mcp":
 		return runMCP(stdout, stderr)
 	case "-h", "--help", "help":
@@ -158,6 +164,52 @@ func runElevate(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, resp.Message)
 	return 0
+}
+
+func runApprove(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("keyhole approve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	session := fs.String("session", "", "session directory shown in the prompt (default: every running session)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: keyhole approve [--session <dir>] <code>")
+		return 2
+	}
+	// Not a security boundary (the variable is easy to unset), just a guard
+	// against an agent approving its own request by accident.
+	if os.Getenv("KEYHOLE_SESSION_DIR") != "" {
+		fmt.Fprintln(stderr, "keyhole approve: run this from a terminal outside the keyhole exec session")
+		return 1
+	}
+	dirs := []string{*session}
+	if *session == "" {
+		if dirs = kexec.FindSessions(); len(dirs) == 0 {
+			fmt.Fprintln(stderr, "keyhole approve: no running keyhole exec session found")
+			return 1
+		}
+	}
+	msg := ""
+	for _, d := range dirs {
+		resp, err := kexec.ApproveElevation(d, fs.Arg(0))
+		switch {
+		case err != nil:
+			if msg == "" {
+				msg = err.Error()
+			}
+		case resp.OK:
+			fmt.Fprintf(stdout, "keyhole approve: %s (%s)\n", resp.Message, d)
+			return 0
+		case msg == "" || !strings.HasPrefix(resp.Message, "no elevation request"):
+			msg = resp.Message
+		}
+	}
+	fmt.Fprintf(stderr, "keyhole approve: %s\n", msg)
+	return 1
 }
 
 func runMCP(stdout, stderr io.Writer) int {

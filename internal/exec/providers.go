@@ -63,8 +63,12 @@ type policyDocument struct {
 // readOnlyActions is what the inline session policy allows.
 var readOnlyActions = []string{"*:Describe*", "*:Get*", "*:List*"}
 
-// secretReadActions match Get*/List* but hand out secrets or new credentials,
-// so the read-only session policy denies them explicitly.
+// secretReadActions match the read-only allow list (Describe*/Get*/List*) but
+// hand out secrets, new credentials or bulk data, so the read-only session
+// policy denies them explicitly. Besides the obvious secret stores this covers
+// places where secrets routinely end up in plaintext: Lambda environment
+// variables, ECS container definitions, EC2 console output, and S3 object
+// contents (read-only means metadata, not the data itself).
 var secretReadActions = []string{
 	"secretsmanager:GetSecretValue",
 	"ssm:GetParameter*",
@@ -79,6 +83,11 @@ var secretReadActions = []string{
 	"ec2:GetPasswordData",
 	"lightsail:GetInstanceAccessDetails",
 	"lambda:GetFunction",
+	"lambda:GetFunctionConfiguration",
+	"ecs:DescribeTaskDefinition",
+	"ec2:GetConsoleOutput",
+	"s3:GetObject",
+	"s3:GetObjectVersion",
 }
 
 // ReadOnlySessionPolicy returns the compact inline session policy passed to

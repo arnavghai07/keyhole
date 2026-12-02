@@ -18,7 +18,7 @@ const (
 // ttyPrompter asks on the console (CONIN$/CONOUT$), not the agent's pipes.
 type ttyPrompter struct{}
 
-func (ttyPrompter) Confirm(prompt string) (bool, error) {
+func (ttyPrompter) Confirm(req PromptRequest) (bool, error) {
 	in, err := os.OpenFile("CONIN$", os.O_RDWR, 0)
 	if err != nil {
 		return false, err
@@ -29,22 +29,24 @@ func (ttyPrompter) Confirm(prompt string) (bool, error) {
 		return false, err
 	}
 	defer out.Close()
-
-	h := syscall.Handle(in.Fd())
-	var mode uint32
-	if syscall.GetConsoleMode(h, &mode) == nil {
-		procSetConsoleMode.Call(uintptr(h), uintptr(mode&^(enableLineInput|enableEchoInput)))
-		defer procSetConsoleMode.Call(uintptr(h), uintptr(mode))
-	}
-	if _, err := io.WriteString(out, prompt); err != nil {
+	// The console mode is restored through its own handle: an aborted read
+	// closes in.
+	mode, err := os.OpenFile("CONIN$", os.O_RDWR, 0)
+	if err != nil {
 		return false, err
 	}
-	b, err := readKey(in, promptTimeout, func() { in.Close() })
-	yes := err == nil && (b == 'y' || b == 'Y')
-	if yes {
-		io.WriteString(out, "y\r\n")
-	} else {
-		io.WriteString(out, "N\r\n")
+	defer mode.Close()
+
+	h := syscall.Handle(mode.Fd())
+	var m uint32
+	if syscall.GetConsoleMode(h, &m) == nil {
+		procSetConsoleMode.Call(uintptr(h), uintptr(m&^(enableLineInput|enableEchoInput)))
+		defer procSetConsoleMode.Call(uintptr(h), uintptr(m))
 	}
+	if _, err := io.WriteString(out, req.Text); err != nil {
+		return false, err
+	}
+	yes, echo := awaitAnswer(in, req.External, promptTimeout, func() { in.Close() })
+	io.WriteString(out, echo+"\r\n")
 	return yes, nil
 }

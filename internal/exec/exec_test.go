@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -50,10 +53,10 @@ type fakePrompter struct {
 	prompts []string
 }
 
-func (p *fakePrompter) Confirm(prompt string) (bool, error) {
+func (p *fakePrompter) Confirm(req PromptRequest) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.prompts = append(p.prompts, prompt)
+	p.prompts = append(p.prompts, req.Text)
 	return p.answer, nil
 }
 
@@ -148,7 +151,7 @@ func TestSessionDirIsPrivateAndRemovedOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(filepath.Base(s.Dir), "keyhole-") {
+	if !strings.HasPrefix(filepath.Base(s.Dir), SessionPrefix) {
 		t.Errorf("unexpected session dir name %s", s.Dir)
 	}
 	st, err := os.Stat(s.Dir)
@@ -449,7 +452,11 @@ func TestReadOnlySessionPolicy(t *testing.T) {
 	if deny.Effect != "Deny" {
 		t.Errorf("second statement must be a Deny: %+v", deny)
 	}
-	for _, must := range []string{"secretsmanager:GetSecretValue", "ssm:GetParameter*", "sts:GetSessionToken"} {
+	for _, must := range []string{
+		"secretsmanager:GetSecretValue", "ssm:GetParameter*", "sts:GetSessionToken",
+		"lambda:GetFunctionConfiguration", "ecs:DescribeTaskDefinition", "ec2:GetConsoleOutput",
+		"s3:GetObject", "s3:GetObjectVersion",
+	} {
 		if !hasArg(deny.Action, must) {
 			t.Errorf("deny statement missing %s", must)
 		}
@@ -540,7 +547,7 @@ func TestDefaultDenyPaths(t *testing.T) {
 	home := t.TempDir()
 	other := t.TempDir()
 	kcA, kcB := filepath.Join(other, "a.yaml"), filepath.Join(other, "b.yaml")
-	got := defaultDenyPaths(home, []string{
+	got, files := defaultDenyPaths(home, []string{
 		"KUBECONFIG=" + kcA + string(os.PathListSeparator) + kcB + string(os.PathListSeparator),
 		"AWS_SHARED_CREDENTIALS_FILE=" + filepath.Join(other, "creds"),
 		"GOOGLE_APPLICATION_CREDENTIALS=relative/key.json", // not absolute: ignored
@@ -554,6 +561,14 @@ func TestDefaultDenyPaths(t *testing.T) {
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("defaultDenyPaths:\n got %v\nwant %v", got, want)
 	}
+	for _, p := range []string{filepath.Join(other, "creds"), filepath.Join(home, ".aws", "config"), kcA, kcB} {
+		if !files[p] {
+			t.Errorf("%s names a file and must be hinted as one", p)
+		}
+	}
+	if files[filepath.Join(home, ".aws")] || len(files) != 4 {
+		t.Errorf("only the env-named credential files are files: %v", files)
+	}
 	if w := workDirWarning(SandboxConfig{WorkDir: filepath.Join(home, ".kube", "x"), DenyPaths: got}); len(w) != 1 {
 		t.Errorf("expected a warning for a working dir inside ~/.kube, got %v", w)
 	}
@@ -562,32 +577,329 @@ func TestDefaultDenyPaths(t *testing.T) {
 	}
 }
 
-func TestBwrapArgs(t *testing.T) {
-	cfg := SandboxConfig{WorkDir: "/work", DenyPaths: []string{"/h/.aws", "/h/.kube", "/h/creds.ini", "/h/.ssh"}}
-	kind := func(p string) (bool, bool) {
-		switch p {
-		case "/h/.aws", "/h/.kube":
-			return true, true
-		case "/h/creds.ini":
-			return true, false
-		}
-		return false, false
+// fakeFS is an in-memory tree for the sandbox planners. Paths are written
+// POSIX-style and converted with fp, so the tests run on every OS.
+type fakeFS struct {
+	dirs, files map[string]bool
+	links       map[string]string
+}
+
+func fp(p string) string { return filepath.FromSlash(p) }
+
+func newFakeFS() *fakeFS {
+	return &fakeFS{dirs: map[string]bool{fp("/"): true}, files: map[string]bool{}, links: map[string]string{}}
+}
+
+func (f *fakeFS) addParents(p string) {
+	for d := filepath.Dir(p); !f.dirs[d]; d = filepath.Dir(d) {
+		f.dirs[d] = true
 	}
-	args := strings.Join(BwrapArgs(cfg, "/s/empty", []string{"claude", "--resume"}, kind), " ")
-	for _, want := range []string{
-		"--die-with-parent", "--new-session", "--unshare-pid --bind / / --dev-bind /dev /dev --proc /proc",
-		"--ro-bind /s/empty /h/.aws", "--ro-bind /s/empty /h/.kube", "--ro-bind /dev/null /h/creds.ini",
-		"--chdir /work", "-- claude --resume",
+}
+
+func (f *fakeFS) dir(ps ...string) *fakeFS {
+	for _, p := range ps {
+		f.dirs[fp(p)] = true
+		f.addParents(fp(p))
+	}
+	return f
+}
+
+func (f *fakeFS) file(ps ...string) *fakeFS {
+	for _, p := range ps {
+		f.files[fp(p)] = true
+		f.addParents(fp(p))
+	}
+	return f
+}
+
+func (f *fakeFS) link(p, target string) *fakeFS {
+	f.links[fp(p)] = fp(target)
+	f.addParents(fp(p))
+	return f
+}
+
+func (f *fakeFS) Readlink(p string) (string, bool) {
+	t, ok := f.links[p]
+	return t, ok
+}
+
+func (f *fakeFS) Stat(p string) (bool, bool) {
+	for i := 0; i < maxLinkDepth; i++ {
+		t, ok := f.links[p]
+		if !ok {
+			break
+		}
+		if !isAbsPath(t) {
+			t = filepath.Join(filepath.Dir(p), t)
+		}
+		p = filepath.Clean(t)
+	}
+	return f.dirs[p] || f.files[p], f.dirs[p]
+}
+
+func TestResolvePathLongestExistingParent(t *testing.T) {
+	// macOS layout: /tmp and /var are symlinks into /private.
+	fsys := newFakeFS().
+		dir("/private/tmp", "/private/var/folders/xy", "/Users/me/dotfiles/aws").
+		link("/tmp", "private/tmp").
+		link("/var", "/private/var").
+		link("/Users/me/.aws", "dotfiles/aws").
+		link("/Users/me/.kube", "/Users/me/dotfiles/kube"). // dangling
+		link("/Users/me/loop", "/Users/me/loop")
+	for in, want := range map[string]string{
+		"/tmp/kc/new.yaml":           "/private/tmp/kc/new.yaml", // missing below a symlinked ancestor
+		"/var/folders/xy/kubeconfig": "/private/var/folders/xy/kubeconfig",
+		"/Users/me/.aws":             "/Users/me/dotfiles/aws", // symlinked dotfiles dir
+		"/Users/me/.aws/config":      "/Users/me/dotfiles/aws/config",
+		"/Users/me/.kube/config":     "/Users/me/dotfiles/kube/config", // dangling link is followed
+		"/Users/me/plain":            "/Users/me/plain",
+		"/nowhere/at/all":            "/nowhere/at/all",
+		"/Users/me/loop/x":           "/Users/me/loop/x", // link loop terminates
 	} {
-		if !strings.Contains(args, want) {
-			t.Errorf("bwrap args missing %q:\n%s", want, args)
+		if got := resolvePath(fsys, fp(in)); got != fp(want) {
+			t.Errorf("resolvePath(%s) = %s, want %s", in, got, fp(want))
 		}
 	}
-	if strings.Contains(args, "/h/.ssh") {
-		t.Errorf("missing paths must be skipped:\n%s", args)
+}
+
+func TestResolvePathRealSymlinks(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir()) // /private/var/... on macOS
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.HasSuffix(args, "-- claude --resume") {
-		t.Errorf("command must come last: %s", args)
+	real := filepath.Join(base, "dotfiles", "aws")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(base, ".aws")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(base, "dotfiles", "kube"), filepath.Join(base, ".kube")); err != nil {
+		t.Fatal(err)
+	}
+	for in, want := range map[string]string{
+		filepath.Join(base, ".aws"):                    real,
+		filepath.Join(base, ".aws", "sub", "config"):   filepath.Join(real, "sub", "config"),
+		filepath.Join(base, ".kube", "config"):         filepath.Join(base, "dotfiles", "kube", "config"),
+		filepath.Join(t.TempDir(), "missing", "x.yml"): "",
+	} {
+		got := resolvePath(osFS{}, in)
+		if want == "" { // unresolved temp dir: compare against EvalSymlinks of the existing part
+			parent, _ := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(in)))
+			want = filepath.Join(parent, "missing", "x.yml")
+		}
+		if got != want {
+			t.Errorf("resolvePath(%s) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestPlanBwrapMountsSymlinkedAndMissing(t *testing.T) {
+	fsys := newFakeFS().
+		dir("/h/dotfiles/aws", "/h/.kube", "/h/kc", "/s/empty").
+		file("/h/creds.ini", "/h/dotfiles/aws/config").
+		link("/h/.aws", "dotfiles/aws").
+		link("/h/gcloud", "/h/dotfiles/gcloud") // dangling
+	cfg := SandboxConfig{
+		DenyPaths: []string{
+			fp("/h/.aws"), fp("/h/.kube"), fp("/h/.ssh"), fp("/h/.config/gh"), fp("/h/creds.ini"),
+			fp("/h/.aws/config"),    // under a covered dir: dropped
+			fp("/h/kc/new.yaml"),    // missing file
+			fp("/h/gcloud"),         // dangling dotfiles link
+			fp("/h/creds.ini/nope"), // parent is a file: nothing can be created
+		},
+		FileHints: map[string]bool{fp("/h/.aws/config"): true, fp("/h/kc/new.yaml"): true, fp("/h/creds.ini"): true},
+	}
+	got := planBwrapMounts(cfg, fsys)
+	want := []bwrapMount{
+		{Target: fp("/h/.config"), Dir: true, Create: true}, // first missing component of ~/.config/gh
+		{Target: fp("/h/.kube"), Dir: true},
+		{Target: fp("/h/.ssh"), Dir: true, Create: true},
+		{Target: fp("/h/creds.ini")},
+		{Target: fp("/h/dotfiles/aws"), Dir: true}, // the real target of ~/.aws
+		{Target: fp("/h/dotfiles/gcloud"), Dir: true, Create: true},
+		{Target: fp("/h/kc/new.yaml"), Create: true},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("planBwrapMounts:\n got %v\nwant %v", got, want)
+	}
+
+	args := BwrapArgs(SandboxConfig{WorkDir: "/work"}, got, "/s/empty", 3, []string{"claude", "--resume"})
+	joined := strings.Join(args, " ")
+	for _, w := range []string{
+		"--die-with-parent", "--unshare-pid --bind / / --dev-bind /dev /dev --proc /proc", "--seccomp 3",
+		"--ro-bind /s/empty " + fp("/h/dotfiles/aws"), "--ro-bind /s/empty " + fp("/h/.ssh"),
+		"--ro-bind /dev/null " + fp("/h/creds.ini"), "--ro-bind /dev/null " + fp("/h/kc/new.yaml"),
+		"--chdir /work",
+	} {
+		if !strings.Contains(joined, w) {
+			t.Errorf("bwrap args missing %q:\n%s", w, joined)
+		}
+	}
+	if hasArg(args, "--new-session") {
+		t.Errorf("--new-session detaches the controlling terminal (/dev/tty ENXIO, no Ctrl-C):\n%s", joined)
+	}
+	if !strings.HasSuffix(joined, "-- claude --resume") {
+		t.Errorf("command must come last: %s", joined)
+	}
+	if hasArg(BwrapArgs(SandboxConfig{}, nil, "/e", -1, []string{"x"}), "--seccomp") {
+		t.Error("no seccomp fd => no --seccomp")
+	}
+}
+
+func TestCreatePlaceholdersAndCleanup(t *testing.T) {
+	base := t.TempDir()
+	existing := filepath.Join(base, "existing")
+	if err := os.Mkdir(existing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	newDir, newFile := filepath.Join(base, ".aws"), filepath.Join(base, "kc.yaml")
+	raced := filepath.Join(base, "raced") // planned as a dir, but a file appeared
+	if err := os.WriteFile(raced, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mounts, cleanup := createPlaceholders([]bwrapMount{
+		{Target: existing, Dir: true},
+		{Target: newDir, Dir: true, Create: true},
+		{Target: newFile, Create: true},
+		{Target: raced, Dir: true, Create: true},
+		{Target: filepath.Join(base, "no", "parent"), Dir: true, Create: true}, // cannot create: dropped
+	})
+	want := []bwrapMount{{Target: existing, Dir: true}, {Target: newDir, Dir: true, Create: true}, {Target: newFile, Create: true}, {Target: raced}}
+	if fmt.Sprint(mounts) != fmt.Sprint(want) {
+		t.Errorf("mounts:\n got %v\nwant %v", mounts, want)
+	}
+	if st, err := os.Stat(newDir); err != nil || !st.IsDir() {
+		t.Fatalf("placeholder dir not created: %v", err)
+	}
+	if st, err := os.Stat(newFile); err != nil || st.Size() != 0 {
+		t.Fatalf("placeholder file not created: %v", err)
+	}
+	// The user writes a real config into one placeholder during the session.
+	if err := os.WriteFile(newFile, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if _, err := os.Stat(newDir); !os.IsNotExist(err) {
+		t.Errorf("empty placeholder dir should be removed: %v", err)
+	}
+	if b, err := os.ReadFile(newFile); err != nil || len(b) == 0 {
+		t.Errorf("non-empty file must be kept: %v", err)
+	}
+	if _, err := os.Stat(existing); err != nil {
+		t.Errorf("pre-existing dir must be untouched: %v", err)
+	}
+}
+
+// runBPF interprets the subset of classic BPF that tiocstiFilter emits.
+func runBPF(t *testing.T, prog []bpfInsn, nr int32, arch uint32, arg1 uint64) uint32 {
+	t.Helper()
+	var data [64]byte
+	binary.LittleEndian.PutUint32(data[0:], uint32(nr))
+	binary.LittleEndian.PutUint32(data[4:], arch)
+	binary.LittleEndian.PutUint64(data[24:], arg1)
+	var a uint32
+	for pc := 0; pc < len(prog); pc++ {
+		in := prog[pc]
+		switch in.Code {
+		case bpfLdAbsW:
+			a = binary.LittleEndian.Uint32(data[in.K:])
+		case bpfJeqK:
+			if a == in.K {
+				pc += int(in.Jt)
+			} else {
+				pc += int(in.Jf)
+			}
+		case bpfRetK:
+			return in.K
+		default:
+			t.Fatalf("unexpected opcode %#x at %d", in.Code, pc)
+		}
+	}
+	t.Fatal("program fell off the end")
+	return 0
+}
+
+func TestTIOCSTISeccompFilter(t *testing.T) {
+	prog := tiocstiFilter()
+	deny, allow := uint32(seccompRetErrno|errnoEPERM), uint32(seccompRetAllow)
+	const (
+		x8664, i386, arm64, arm = 0xC000003E, 0x40000003, 0xC00000B7, 0x40000028
+	)
+	for _, c := range []struct {
+		name string
+		nr   int32
+		arch uint32
+		arg  uint64
+		want uint32
+	}{
+		{"x86_64 TIOCSTI", 16, x8664, ioctlTIOCSTI, deny},
+		{"x86_64 TIOCSTI high bits", 16, x8664, 0xdead0000_00005412, deny}, // kernel truncates cmd to 32 bits
+		{"x86_64 TIOCLINUX", 16, x8664, ioctlTIOCLINUX, deny},
+		{"x86_64 TCGETS", 16, x8664, 0x5401, allow},
+		{"x86_64 TIOCSPGRP", 16, x8664, 0x5410, allow},
+		{"x86_64 other syscall", 1, x8664, ioctlTIOCSTI, allow},
+		{"x32 TIOCSTI", 0x40000000 + 514, x8664, ioctlTIOCSTI, deny},
+		{"i386 TIOCSTI", 54, i386, ioctlTIOCSTI, deny},
+		{"i386 nr 16 is not ioctl", 16, i386, ioctlTIOCSTI, allow},
+		{"aarch64 TIOCSTI", 29, arm64, ioctlTIOCSTI, deny},
+		{"arm TIOCLINUX", 54, arm, ioctlTIOCLINUX, deny},
+		{"unknown arch", 16, 0x12345678, ioctlTIOCSTI, allow},
+	} {
+		if got := runBPF(t, prog, c.nr, c.arch, c.arg); got != c.want {
+			t.Errorf("%s: got %#x, want %#x", c.name, got, c.want)
+		}
+	}
+	if b := encodeBPF(prog); len(b) != 8*len(prog) || binary.LittleEndian.Uint16(b) != bpfLdAbsW {
+		t.Errorf("sock_filter encoding: %d bytes for %d insns", len(b), len(prog))
+	}
+}
+
+func TestBwrapFailureHint(t *testing.T) {
+	for _, msg := range []string{
+		"bwrap: setting up uid map: Permission denied",
+		"bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces.",
+		"bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
+	} {
+		if h := bwrapFailureHint(msg); !strings.Contains(h, "Ubuntu 24.04") || !strings.Contains(h, "AppArmor") {
+			t.Errorf("no AppArmor hint for %q: %q", msg, h)
+		}
+	}
+	if h := bwrapFailureHint("bwrap: execvp claude: No such file or directory"); h != "" {
+		t.Errorf("unrelated error got a hint: %q", h)
+	}
+}
+
+func TestSessionSocketPathIsShort(t *testing.T) {
+	withTmp := newFakeFS()
+	withTmp.dirs["/tmp"] = true // chooseSessionParent probes the literal Unix path
+	if got := chooseSessionParent("darwin", withTmp); got != "/tmp" {
+		t.Errorf("darwin with /tmp: %q", got)
+	}
+	if got := chooseSessionParent("linux", newFakeFS()); got != "" {
+		t.Errorf("no /tmp => fall back to os.TempDir(), got %q", got)
+	}
+	if got := chooseSessionParent("windows", newFakeFS().dir("/tmp")); got != "" {
+		t.Errorf("windows uses os.TempDir(), got %q", got)
+	}
+	if maxSocketPath("darwin") != 104 || maxSocketPath("linux") != 108 {
+		t.Error("sun_path limits")
+	}
+
+	s, err := NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	sock := filepath.Join(s.Dir, SocketName)
+	if len(sock) >= 104 {
+		t.Errorf("socket path %s is %d bytes; macOS allows 103", sock, len(sock))
+	}
+	if runtime.GOOS != "windows" && sessionParent() == "/tmp" && !strings.HasPrefix(s.Dir, "/tmp/"+SessionPrefix) {
+		t.Errorf("session dir %s should live under /tmp", s.Dir)
+	}
+	if _, err := ListenElevation(strings.Repeat("d", 120)); err == nil || !strings.Contains(err.Error(), "AF_UNIX") {
+		t.Errorf("over-long socket path must be rejected up front, got %v", err)
 	}
 }
 
@@ -712,6 +1024,214 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.w.Write(p)
+}
+
+// externalPrompter models a user who never touches the agent's terminal and
+// answers with `keyhole approve` from a second one.
+type externalPrompter struct {
+	mu    sync.Mutex
+	texts []string
+}
+
+func (p *externalPrompter) Confirm(req PromptRequest) (bool, error) {
+	p.mu.Lock()
+	p.texts = append(p.texts, req.Text)
+	p.mu.Unlock()
+	select {
+	case d := <-req.External:
+		return d, nil
+	case <-time.After(20 * time.Second):
+		return false, errors.New("no decision")
+	}
+}
+
+func (p *externalPrompter) waitPrompt(t *testing.T, n int) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		if len(p.texts) >= n {
+			s := p.texts[n-1]
+			p.mu.Unlock()
+			return s
+		}
+		p.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("prompt never shown")
+	return ""
+}
+
+var approveHint = regexp.MustCompile(`keyhole approve --session (\S+) ([0-9A-Z]{4}-[0-9A-Z]{4})`)
+
+func TestElevationApproveFromSecondTerminal(t *testing.T) {
+	s, err := NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	creds := &CredentialManager{
+		Session:  s,
+		AWS:      &AWSProvider{RoleARN: "arn:aws:iam::1:role/Dev", Runner: &fakeRunner{fn: stsFake}},
+		Deadline: time.Now().Add(time.Hour),
+	}
+	if _, err := creds.Apply(context.Background(), false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	prompter := &externalPrompter{}
+	elev := &Elevator{Creds: creds, Prompt: prompter, SessionDir: s.Dir}
+	defer elev.Close()
+	l, err := ListenElevation(s.Dir)
+	if err != nil {
+		t.Skipf("unix sockets unavailable: %v", err)
+	}
+	defer l.Close()
+	go elev.Serve(context.Background(), l)
+
+	if r, err := ApproveElevation(s.Dir, "AAAA-AAAA"); err != nil || r.OK || r.Message != errNoPending {
+		t.Fatalf("approve with nothing pending: %+v %v", r, err)
+	}
+
+	type result struct {
+		resp ElevationResponse
+		err  error
+	}
+	request := func() chan result {
+		ch := make(chan result, 1)
+		go func() {
+			r, err := RequestElevation(s.Dir, ElevationRequest{Reason: "terraform apply", Duration: "10m"})
+			ch <- result{r, err}
+		}()
+		return ch
+	}
+
+	// Approved with the code from the prompt.
+	done := request()
+	m := approveHint.FindStringSubmatch(prompter.waitPrompt(t, 1))
+	if m == nil || m[1] != s.Dir {
+		t.Fatalf("prompt lacks a `keyhole approve --session <dir> <code>` hint: %q", prompter.texts[0])
+	}
+	code := m[2]
+	if r, _ := ApproveElevation(s.Dir, "ZZZZ-ZZZZ"); r.OK || !strings.Contains(r.Message, "wrong") {
+		t.Fatalf("wrong code accepted: %+v", r)
+	}
+	if r, err := ApproveElevation(s.Dir, strings.ToLower(strings.ReplaceAll(code, "-", ""))); err != nil || !r.OK {
+		t.Fatalf("correct code (any case, no dash) rejected: %+v %v", r, err)
+	}
+	res := <-done
+	if res.err != nil || !res.resp.OK {
+		t.Fatalf("requester: %+v %v", res.resp, res.err)
+	}
+	if strings.Contains(res.resp.Message, code) {
+		t.Error("the approval code must never be sent to the requesting agent")
+	}
+	if !strings.Contains(readCreds(t, s), "ASIAELEVATEDKEY00001") {
+		t.Error("credentials were not elevated")
+	}
+	if r, _ := ApproveElevation(s.Dir, code); r.OK {
+		t.Error("an approval code must be single-use")
+	}
+
+	// Guessing: the third wrong code denies the request.
+	done = request()
+	prompter.waitPrompt(t, 2)
+	for i := 0; i < maxApproveFailures; i++ {
+		if r, _ := ApproveElevation(s.Dir, "0000-0000"); r.OK {
+			t.Fatal("guess accepted")
+		}
+	}
+	if res := <-done; res.resp.OK || !strings.Contains(res.resp.Message, "denied") {
+		t.Errorf("request should be denied after %d wrong codes: %+v", maxApproveFailures, res.resp)
+	}
+}
+
+func TestElevationPausesAgentDuringPrompt(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		events []string
+	)
+	record := func(e string) { mu.Lock(); events = append(events, e); mu.Unlock() }
+	prompter := &recordingPrompter{record: record}
+	e := &Elevator{
+		Creds:  &CredentialManager{AWS: &AWSProvider{}, Deadline: time.Now().Add(time.Hour)},
+		Prompt: prompter,
+		Pause: func() func() {
+			record("pause")
+			return func() { record("resume") }
+		},
+	}
+	if r := e.Handle(ElevationRequest{Reason: "x"}); r.OK {
+		t.Fatalf("denied prompt approved: %+v", r)
+	}
+	if got := strings.Join(events, ","); got != "pause,prompt,resume" {
+		t.Errorf("events = %s, want pause,prompt,resume", got)
+	}
+	if !strings.Contains(prompter.last, "paused") {
+		t.Errorf("prompt should say the agent is paused: %q", prompter.last)
+	}
+
+	e.Pause = func() func() { return nil } // could not pause (no job control)
+	e.Handle(ElevationRequest{Reason: "x"})
+	if strings.Contains(prompter.last, "paused") {
+		t.Errorf("prompt must not claim a pause that did not happen: %q", prompter.last)
+	}
+}
+
+type recordingPrompter struct {
+	record func(string)
+	last   string
+}
+
+func (p *recordingPrompter) Confirm(req PromptRequest) (bool, error) {
+	p.record("prompt")
+	p.last = req.Text
+	return false, nil
+}
+
+func TestPauseProcessGroupStopsAndContinues(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no process groups / SIGSTOP on Windows")
+	}
+	cmd := osexec.Command("sleep", "30")
+	setOwnProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	state := func() string {
+		out, _ := osexec.Command("ps", "-o", "stat=", "-p", fmt.Sprint(cmd.Process.Pid)).Output()
+		return strings.TrimSpace(string(out))
+	}
+	waitState := func(want func(string) bool, what string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !want(state()) {
+			if time.Now().After(deadline) {
+				t.Fatalf("process never became %s (state %q)", what, state())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	resume, err := pauseProcessGroup(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitState(func(s string) bool { return strings.HasPrefix(s, "T") }, "stopped")
+	resume()
+	waitState(func(s string) bool { return s != "" && !strings.HasPrefix(s, "T") }, "running")
+}
+
+func TestNormalizeApprovalCode(t *testing.T) {
+	c, err := newApprovalCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c) != 9 || c[4] != '-' || normalizeCode(c) != c {
+		t.Errorf("code %q is not in normal form", c)
+	}
+	if got := normalizeCode(" o1il-23zz "); got != "0111-23ZZ" {
+		t.Errorf("normalizeCode = %q", got)
+	}
 }
 
 // --------------------------------------------------------------- MCP ----

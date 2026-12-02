@@ -10,10 +10,13 @@ import (
 )
 
 // realPaths returns p plus its symlink-resolved form. Seatbelt matches real
-// paths (/var is /private/var on macOS), so both are listed.
+// paths (/var is /private/var, /tmp is /private/tmp on macOS), so both are
+// listed. resolvePath also handles paths that do not exist yet (a custom
+// KUBECONFIG under /tmp) by resolving the longest existing ancestor and
+// re-appending the rest, which plain EvalSymlinks cannot.
 func realPaths(p string) []string {
 	out := []string{p}
-	if r, err := filepath.EvalSymlinks(p); err == nil && r != p {
+	if r := resolvePath(osFS{}, p); r != p {
 		out = append(out, r)
 	}
 	return out

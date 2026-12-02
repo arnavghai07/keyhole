@@ -141,6 +141,7 @@ func Run(parent context.Context, o Options) int {
 	var (
 		childMu  sync.Mutex
 		child    *os.Process
+		jc       *jobControl // set before child; read only after child != nil
 		gotSig   os.Signal
 		finished = make(chan struct{})
 	)
@@ -161,18 +162,33 @@ func Run(parent context.Context, o Options) int {
 					cancel() // still setting up: abort minting
 					continue
 				}
-				if s == os.Interrupt {
-					continue // the child got Ctrl-C from the terminal itself
-				}
-				if err := p.Signal(s); err != nil {
-					_ = p.Kill()
-					continue
+				kill := func() { _ = p.Kill() }
+				if jc != nil {
+					// The child's group owns the terminal, so this signal
+					// did not come from it (not even SIGINT): forward it to
+					// the whole group.
+					kill = jc.kill
+					if err := jc.signal(s); err != nil {
+						kill()
+						continue
+					}
+					if s == os.Interrupt {
+						continue
+					}
+				} else {
+					if s == os.Interrupt {
+						continue // same process group: the child got Ctrl-C itself
+					}
+					if err := p.Signal(s); err != nil {
+						kill()
+						continue
+					}
 				}
 				go func() {
 					select {
 					case <-finished:
 					case <-time.After(killGrace):
-						_ = p.Kill()
+						kill()
 					}
 				}()
 			}
@@ -208,9 +224,10 @@ func Run(parent context.Context, o Options) int {
 	defer revokeTimer.Stop()
 
 	// Sandbox.
+	deny, files := defaultDenyPaths(o.Home, o.Environ)
 	cfg := SandboxConfig{
 		Home: o.Home, SessionDir: sess.Dir, WorkDir: o.WorkDir, Strict: o.Strict,
-		DenyPaths: defaultDenyPaths(o.Home, o.Environ),
+		DenyPaths: deny, FileHints: files,
 	}
 	sb := SandboxResult{Argv: o.Command, Backend: "disabled"}
 	if !o.noSandbox {
@@ -219,9 +236,23 @@ func Run(parent context.Context, o Options) int {
 			return 1
 		}
 	}
+	if sb.Cleanup != nil {
+		defer sb.Cleanup()
+	}
+	defer closeFiles(sb.ExtraFiles)
+
+	// Job control: the child becomes the terminal's foreground job, so it can
+	// be paused while the user answers an elevation prompt.
+	jc = newJobControl(o.Stdin, o.Stdout, o.Stderr)
+	if jc != nil {
+		defer jc.restore()
+	}
 
 	// JIT elevation endpoint.
-	elev := &Elevator{Creds: creds, Prompt: o.prompter, Elevated: elevated, Log: o.Stderr}
+	elev := &Elevator{Creds: creds, Prompt: o.prompter, Elevated: elevated, Log: o.Stderr, SessionDir: sess.Dir}
+	if jc != nil {
+		elev.Pause = jc.pause
+	}
 	defer elev.Close()
 	socketNote := "keyhole elevate --reason \"...\"  or MCP server: keyhole mcp"
 	if l, err := ListenElevation(sess.Dir); err != nil {
@@ -248,20 +279,47 @@ func Run(parent context.Context, o Options) int {
 	cmd.Env = childEnv(o.Environ, sessionEnv(sess, o.Profile))
 	cmd.Dir = o.WorkDir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = o.Stdin, o.Stdout, o.Stderr
+	cmd.ExtraFiles = sb.ExtraFiles
+	if jc != nil {
+		jc.configure(cmd)
+	}
 
 	childMu.Lock()
 	if ctx.Err() != nil { // signalled between setup and start
 		childMu.Unlock()
 		return 130
 	}
-	if err := cmd.Start(); err != nil {
+	if sb.IgnoreInterrupts {
+		// Inherited by bwrap across fork+exec; see SandboxResult.
+		signal.Ignore(os.Interrupt, syscall.SIGQUIT)
+	}
+	err = cmd.Start()
+	if sb.IgnoreInterrupts {
+		signal.Reset(syscall.SIGQUIT)
+		if o.signals == nil { // Ignore dropped our Notify registration
+			signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		}
+	}
+	closeFiles(sb.ExtraFiles)
+	if err != nil {
 		childMu.Unlock()
 		errf("start %s: %v", o.Command[0], err)
 		return 127
 	}
 	child = cmd.Process
+	if jc != nil {
+		jc.started(cmd.Process.Pid)
+	}
 	childMu.Unlock()
 
+	if jc != nil {
+		code, err := jc.wait(cmd.Process.Pid)
+		_ = cmd.Process.Release()
+		if err != nil {
+			errf("wait: %v", err)
+		}
+		return code
+	}
 	err = cmd.Wait()
 	childMu.Lock()
 	s := gotSig
@@ -288,6 +346,12 @@ func (o *Options) stderr() io.Writer {
 		return o.Stderr
 	}
 	return os.Stderr
+}
+
+func closeFiles(fs []*os.File) {
+	for _, f := range fs {
+		_ = f.Close()
+	}
 }
 
 func firstNonEmpty(v ...string) string {

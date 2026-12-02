@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -18,11 +19,18 @@ type Session struct {
 	err  error
 }
 
-// NewSession creates a fresh keyhole-* directory under the OS temp dir.
+// SessionPrefix starts every session directory name.
+const SessionPrefix = "kh-"
+
+// NewSession creates a fresh mode-0700 kh-* directory, under /tmp on Unix
+// (see sessionParent) and under the OS temp dir elsewhere.
 func NewSession() (*Session, error) {
-	dir, err := os.MkdirTemp("", "keyhole-*")
+	dir, err := os.MkdirTemp(sessionParent(), SessionPrefix+"*")
 	if err != nil {
-		return nil, err
+		// /tmp exists but is unusable (read-only, full): use $TMPDIR.
+		if dir, err = os.MkdirTemp("", SessionPrefix+"*"); err != nil {
+			return nil, err
+		}
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		_ = os.RemoveAll(dir)
@@ -36,6 +44,36 @@ func NewSession() (*Session, error) {
 		}
 	}
 	return s, nil
+}
+
+// sessionParent is where session dirs are created. On Unix it is /tmp rather
+// than $TMPDIR, because macOS's per-user $TMPDIR
+// (/var/folders/xx/yyyyyyyy/T/) can push $dir/elevate.sock past the 104-byte
+// AF_UNIX sun_path limit. MkdirTemp creates the dir atomically with mode 0700
+// under a random name, so the shared, sticky /tmp is safe to use.
+func sessionParent() string { return chooseSessionParent(runtime.GOOS, osFS{}) }
+
+func chooseSessionParent(goos string, fsys linkFS) string {
+	if goos == "windows" {
+		return "" // os.TempDir()
+	}
+	if exists, isDir := fsys.Stat("/tmp"); exists && isDir {
+		return "/tmp"
+	}
+	return ""
+}
+
+// sessionParents lists every directory that may hold session dirs, for
+// `keyhole approve` discovery.
+func sessionParents() []string {
+	out := []string{}
+	if p := sessionParent(); p != "" {
+		out = append(out, p)
+	}
+	if t := os.TempDir(); len(out) == 0 || filepath.Clean(t) != out[0] {
+		out = append(out, t)
+	}
+	return out
 }
 
 // Path joins elem onto the session directory.

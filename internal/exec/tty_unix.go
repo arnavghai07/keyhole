@@ -10,45 +10,52 @@ import (
 )
 
 // ttyPrompter asks on /dev/tty, so the answer comes from the human at the
-// controlling terminal rather than from the agent's stdin/stdout pipes.
+// controlling terminal rather than from the agent's stdin/stdout pipes. When
+// job control is available, Elevator.Pause has already stopped the agent and
+// made keyhole the terminal's foreground process group.
 type ttyPrompter struct{}
 
-func (ttyPrompter) Confirm(prompt string) (bool, error) {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+func (ttyPrompter) Confirm(req PromptRequest) (bool, error) {
+	out, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0)
 	if err != nil {
 		return false, err
 	}
-	defer tty.Close()
-	restore := cbreak(tty)
-	defer restore()
-	if _, err := io.WriteString(tty, prompt); err != nil {
+	defer out.Close()
+	// A separate read handle, so aborting the read (by closing it) neither
+	// breaks the echo below nor the stty restore, which opens its own handle.
+	in, err := os.OpenFile("/dev/tty", os.O_RDONLY, 0)
+	if err != nil {
 		return false, err
 	}
-	b, err := readKey(tty, promptTimeout, func() { tty.Close() })
-	yes := err == nil && (b == 'y' || b == 'Y')
-	if yes {
-		io.WriteString(tty, "y\r\n")
-	} else {
-		io.WriteString(tty, "N\r\n")
+	defer in.Close()
+	restore := cbreak()
+	defer restore()
+	if _, err := io.WriteString(out, req.Text); err != nil {
+		return false, err
 	}
+	yes, echo := awaitAnswer(in, req.External, promptTimeout, func() { in.Close() })
+	io.WriteString(out, echo+"\r\n")
 	return yes, nil
 }
 
 // cbreak switches the terminal to single-keystroke input via stty (keeping
 // keyhole free of x/term) and returns a function restoring the old mode.
-func cbreak(tty *os.File) func() {
-	get := osexec.Command("stty", "-g")
-	get.Stdin = tty
-	saved, err := get.Output()
+func cbreak() func() {
+	saved, err := stty("-g")
 	if err != nil {
 		return func() {}
 	}
-	set := osexec.Command("stty", "-icanon", "-echo", "min", "1")
-	set.Stdin = tty
-	_ = set.Run()
-	return func() {
-		r := osexec.Command("stty", strings.TrimSpace(string(saved)))
-		r.Stdin = tty
-		_ = r.Run()
+	_, _ = stty("-icanon", "-echo", "min", "1")
+	return func() { _, _ = stty(strings.TrimSpace(string(saved))) }
+}
+
+func stty(args ...string) ([]byte, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
 	}
+	defer tty.Close()
+	cmd := osexec.Command("stty", args...)
+	cmd.Stdin = tty
+	return cmd.Output()
 }

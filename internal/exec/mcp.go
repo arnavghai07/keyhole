@@ -94,6 +94,7 @@ func ServeMCP(r io.Reader, w io.Writer, version string, elevate ElevateFunc) err
 				resp.Error = &rpcError{-32602, "unknown tool or invalid arguments"}
 				break
 			}
+			p.Arguments.Approve = "" // approvals come from the human, never the agent's tool
 			text, isErr := "", false
 			if out, err := elevate(p.Arguments); err != nil {
 				text, isErr = err.Error(), true

@@ -1,18 +1,27 @@
 package exec
 
 import (
+	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 )
+
+// ShimCommand is the hidden keyhole subcommand that the Linux sandbox runs
+// in front of the agent (see RunShim).
+const ShimCommand = "__shim"
 
 // SandboxConfig describes the filesystem view the child should get.
 type SandboxConfig struct {
 	Home       string
 	SessionDir string
 	WorkDir    string
-	DenyPaths  []string // ambient credential stores (dirs or files)
-	Strict     bool     // refuse to run without OS-level isolation
+	DenyPaths  []string        // ambient credential stores (dirs or files)
+	FileHints  map[string]bool // deny paths that name a file, for when they do not exist yet
+	Strict     bool            // refuse to run without OS-level isolation
 }
 
 // SandboxResult is the (possibly wrapped) argv plus user-facing warnings.
@@ -20,30 +29,53 @@ type SandboxResult struct {
 	Argv     []string
 	Warnings []string
 	Backend  string
+
+	// ExtraFiles are inherited by the child as fd 3, 4, ... (bwrap's seccomp
+	// program). The caller closes them once the child has started.
+	ExtraFiles []*os.File
+	// IgnoreInterrupts starts the wrapper with SIGINT/SIGQUIT ignored. Set
+	// for bwrap, whose outer process would otherwise die on Ctrl-C and take
+	// the sandbox down with --die-with-parent; the in-sandbox shim restores
+	// the default dispositions before exec'ing the agent.
+	IgnoreInterrupts bool
+	// Cleanup undoes setup side effects (placeholder mount points).
+	Cleanup func()
 }
 
 // defaultDenyPaths returns the ambient credential stores to hide: the
 // well-known home dirs plus any custom locations named by the ambient env.
-func defaultDenyPaths(home string, ambient []string) []string {
-	paths := []string{
+// files marks the paths that name a single file (credential files and
+// kubeconfigs) rather than a config directory.
+func defaultDenyPaths(home string, ambient []string) (paths []string, files map[string]bool) {
+	dirs := []string{
 		filepath.Join(home, ".aws"),
 		filepath.Join(home, ".kube"),
 		filepath.Join(home, ".ssh"),
 		filepath.Join(home, ".config", "gcloud"),
 		filepath.Join(home, ".config", "gh"),
 	}
+	type cand struct {
+		path string
+		file bool
+	}
+	var cands []cand
+	for _, d := range dirs {
+		cands = append(cands, cand{d, false})
+	}
 	for _, k := range []string{"AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "GH_CONFIG_DIR", "CLOUDSDK_CONFIG"} {
 		if v := lookupEnv(ambient, k); v != "" {
-			paths = append(paths, v)
+			cands = append(cands, cand{v, k != "GH_CONFIG_DIR" && k != "CLOUDSDK_CONFIG"})
 		}
 	}
 	if v := lookupEnv(ambient, "KUBECONFIG"); v != "" {
-		paths = append(paths, filepath.SplitList(v)...)
+		for _, p := range filepath.SplitList(v) {
+			cands = append(cands, cand{p, true})
+		}
 	}
+	files = map[string]bool{}
 	seen := map[string]bool{}
-	var out []string
-	for _, p := range paths {
-		p = strings.TrimSpace(p)
+	for _, c := range cands {
+		p := strings.TrimSpace(c.path)
 		if p == "" {
 			continue
 		}
@@ -56,10 +88,13 @@ func defaultDenyPaths(home string, ambient []string) []string {
 		p = filepath.Clean(p)
 		if !seen[p] {
 			seen[p] = true
-			out = append(out, p)
+			paths = append(paths, p)
+			if c.file {
+				files[p] = true
+			}
 		}
 	}
-	return out
+	return paths, files
 }
 
 // within reports whether p is base or inside it.
@@ -104,10 +139,18 @@ func SeatbeltProfile(cfg SandboxConfig) string {
 	return b.String()
 }
 
-// pathKind reports whether p exists and is a directory.
-type pathKind func(p string) (exists, isDir bool)
+// linkFS is the slice of the filesystem the sandbox planners need. The real
+// implementation is osFS; tests substitute an in-memory tree.
+type linkFS interface {
+	// Stat follows symlinks.
+	Stat(p string) (exists, isDir bool)
+	// Readlink returns p's target when p itself is a symlink.
+	Readlink(p string) (target string, isLink bool)
+}
 
-func statKind(p string) (bool, bool) {
+type osFS struct{}
+
+func (osFS) Stat(p string) (bool, bool) {
 	st, err := os.Stat(p)
 	if err != nil {
 		return false, false
@@ -115,29 +158,196 @@ func statKind(p string) (bool, bool) {
 	return true, st.IsDir()
 }
 
+func (osFS) Readlink(p string) (string, bool) {
+	st, err := os.Lstat(p)
+	if err != nil || st.Mode()&os.ModeSymlink == 0 {
+		return "", false
+	}
+	t, err := os.Readlink(p)
+	return t, err == nil
+}
+
+const maxLinkDepth = 40
+
+func isAbsPath(p string) bool {
+	return filepath.IsAbs(p) || strings.HasPrefix(p, string(filepath.Separator))
+}
+
+// resolvePath returns the real path that p refers to, even when p does not
+// exist yet: symlinks are followed in every existing component (including a
+// dangling final link, e.g. ~/.aws -> ~/dotfiles/aws before that dir exists),
+// and the missing remainder is re-appended to the longest existing ancestor.
+// So /tmp/kc/new.yaml becomes /private/tmp/kc/new.yaml on macOS.
+func resolvePath(fsys linkFS, p string) string {
+	return resolveDepth(fsys, filepath.Clean(p), 0)
+}
+
+func resolveDepth(fsys linkFS, p string, depth int) string {
+	sep := string(filepath.Separator)
+	vol := filepath.VolumeName(p)
+	parts := strings.Split(strings.TrimPrefix(p[len(vol):], sep), sep)
+	cur := vol + sep
+	for i, name := range parts {
+		if name == "" {
+			continue
+		}
+		next := filepath.Join(cur, name)
+		if t, ok := fsys.Readlink(next); ok && depth < maxLinkDepth {
+			if !isAbsPath(t) {
+				t = filepath.Join(cur, t) // cur is already real, so ".." is safe
+			}
+			cur = resolveDepth(fsys, filepath.Clean(t), depth+1)
+			continue
+		}
+		if exists, _ := fsys.Stat(next); !exists {
+			return filepath.Join(append([]string{next}, parts[i+1:]...)...)
+		}
+		cur = next
+	}
+	return cur
+}
+
+// bwrapMount is one credential store that bwrap covers with an empty,
+// read-only view.
+type bwrapMount struct {
+	Target string // real (symlink-resolved) path
+	Dir    bool   // cover with the empty dir; otherwise with /dev/null
+	Create bool   // Target does not exist; keyhole creates an empty placeholder first
+}
+
+// planBwrapMounts decides what to cover for each deny path:
+//   - the symlink-resolved target, so a dotfiles link (~/.aws ->
+//     ~/dotfiles/aws) cannot be read through its real path;
+//   - for a path that does not exist yet, its first missing component, so the
+//     agent cannot create e.g. ~/.aws/config with a credential_process that
+//     the user's next unsandboxed session would run. bwrap needs a mount
+//     point, so these are marked Create;
+//   - nothing below a directory that is already covered (bwrap could not
+//     create a mount point inside the read-only empty dir).
+func planBwrapMounts(cfg SandboxConfig, fsys linkFS) []bwrapMount {
+	var all []bwrapMount
+	for _, p := range cfg.DenyPaths {
+		r := resolvePath(fsys, p)
+		if exists, isDir := fsys.Stat(r); exists {
+			all = append(all, bwrapMount{Target: r, Dir: isDir})
+			continue
+		}
+		m, ok := firstMissing(fsys, r)
+		if !ok {
+			continue // the parent is a file or nothing exists: nothing to create under
+		}
+		all = append(all, bwrapMount{Target: m, Dir: m != r || !cfg.FileHints[p], Create: true})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Target < all[j].Target })
+	var out []bwrapMount
+	for _, m := range all {
+		covered := false
+		for _, k := range out {
+			if m.Target == k.Target || (k.Dir && within(m.Target, k.Target)) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// firstMissing returns the shallowest missing component of the missing path
+// r, provided its parent is an existing directory.
+func firstMissing(fsys linkFS, r string) (string, bool) {
+	m := r
+	for {
+		parent := filepath.Dir(m)
+		if parent == m {
+			return "", false
+		}
+		if exists, isDir := fsys.Stat(parent); exists {
+			return m, isDir
+		}
+		m = parent
+	}
+}
+
+// createPlaceholders makes the empty mount points for Create mounts and
+// returns the mounts bwrap should use plus a cleanup that removes the
+// placeholders again if they are still empty. A path keyhole cannot create
+// is dropped: the agent runs as the same user and cannot create it either.
+func createPlaceholders(mounts []bwrapMount) ([]bwrapMount, func()) {
+	var created []string
+	var out []bwrapMount
+	for _, m := range mounts {
+		if !m.Create {
+			out = append(out, m)
+			continue
+		}
+		var err error
+		if m.Dir {
+			err = os.Mkdir(m.Target, 0o700)
+		} else {
+			var f *os.File
+			if f, err = os.OpenFile(m.Target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+				err = f.Close()
+			}
+		}
+		switch {
+		case err == nil:
+			created = append(created, m.Target)
+			out = append(out, m)
+		case os.IsExist(err):
+			if exists, isDir := (osFS{}).Stat(m.Target); exists { // appeared meanwhile
+				out = append(out, bwrapMount{Target: m.Target, Dir: isDir})
+			}
+		}
+	}
+	return out, func() {
+		for i := len(created) - 1; i >= 0; i-- {
+			removeIfEmpty(created[i])
+		}
+	}
+}
+
+// removeIfEmpty deletes an empty dir or an empty regular file, and leaves
+// anything else (e.g. a config the user wrote meanwhile) alone.
+func removeIfEmpty(p string) {
+	st, err := os.Lstat(p)
+	if err != nil {
+		return
+	}
+	if st.IsDir() || (st.Mode().IsRegular() && st.Size() == 0) {
+		_ = os.Remove(p) // fails harmlessly for a non-empty dir
+	}
+}
+
 // BwrapArgs builds a bubblewrap command line: the host root is bind-mounted,
-// then each existing credential dir is covered by an empty read-only dir
-// (files by /dev/null). --unshare-pid with a fresh /proc stops the child from
-// reading keyhole's own environment via /proc/$PPID/environ, and
-// --new-session blocks TIOCSTI keystroke injection into the approval prompt.
-func BwrapArgs(cfg SandboxConfig, emptyDir string, argv []string, kind pathKind) []string {
+// then each planned credential store is covered by an empty read-only dir
+// (files by /dev/null).
+//
+// --unshare-pid with a fresh /proc stops the child from reading keyhole's own
+// environment via /proc/$PPID/environ. --new-session is deliberately NOT used:
+// it detaches the controlling terminal, so TUIs fail to open /dev/tty (ENXIO)
+// and Ctrl-C can no longer reach them. Instead the seccomp program on
+// seccompFD (see tiocstiFilter) blocks TIOCSTI/TIOCLINUX keystroke injection
+// into the approval prompt, which is what bwrap's documentation recommends
+// when --new-session is not used (CVE-2017-5226).
+func BwrapArgs(cfg SandboxConfig, mounts []bwrapMount, emptyDir string, seccompFD int, argv []string) []string {
 	args := []string{
 		"--die-with-parent",
-		"--new-session",
 		"--unshare-pid",
 		"--bind", "/", "/",
 		"--dev-bind", "/dev", "/dev",
 		"--proc", "/proc",
 	}
-	for _, p := range cfg.DenyPaths {
-		exists, isDir := kind(p)
-		switch {
-		case !exists:
-			continue // bwrap cannot mount over a missing path without creating it
-		case isDir:
-			args = append(args, "--ro-bind", emptyDir, p)
-		default:
-			args = append(args, "--ro-bind", "/dev/null", p)
+	if seccompFD >= 0 {
+		args = append(args, "--seccomp", strconv.Itoa(seccompFD))
+	}
+	for _, m := range mounts {
+		if m.Dir {
+			args = append(args, "--ro-bind", emptyDir, m.Target)
+		} else {
+			args = append(args, "--ro-bind", "/dev/null", m.Target)
 		}
 	}
 	if cfg.WorkDir != "" {
@@ -145,6 +355,129 @@ func BwrapArgs(cfg SandboxConfig, emptyDir string, argv []string, kind pathKind)
 	}
 	args = append(args, "--")
 	return append(args, argv...)
+}
+
+// bwrapFailureHint explains the usual reason an unprivileged bwrap cannot
+// start, given its stderr.
+func bwrapFailureHint(stderr string) string {
+	s := strings.ToLower(stderr)
+	for _, k := range []string{"namespace", "uid map", "permission denied", "operation not permitted", "no permissions"} {
+		if strings.Contains(s, k) {
+			return "bwrap could not create its namespaces. Ubuntu 24.04+ restricts unprivileged user " +
+				"namespaces by default (kernel.apparmor_restrict_unprivileged_userns=1) unless an AppArmor " +
+				"profile grants bwrap \"userns\"; see the keyhole README for a profile"
+		}
+	}
+	return ""
+}
+
+// ----------------------------------------------------------- seccomp ----
+
+// Classic BPF opcodes and seccomp constants (linux/filter.h, linux/seccomp.h).
+const (
+	bpfLdAbsW = 0x20 // BPF_LD | BPF_W | BPF_ABS
+	bpfJeqK   = 0x15 // BPF_JMP | BPF_JEQ | BPF_K
+	bpfRetK   = 0x06 // BPF_RET | BPF_K
+
+	seccompRetAllow = 0x7fff0000
+	seccompRetErrno = 0x00050000
+	errnoEPERM      = 1
+
+	// struct seccomp_data offsets. Every architecture below is
+	// little-endian, so the low 32 bits of args[1] (the ioctl request,
+	// which the kernel truncates to 32 bits) sit at offset 24.
+	seccompNrOff     = 0
+	seccompArchOff   = 4
+	seccompArg1LoOff = 24
+
+	ioctlTIOCSTI   = 0x5412
+	ioctlTIOCLINUX = 0x541C
+)
+
+type bpfInsn struct {
+	Code   uint16
+	Jt, Jf uint8
+	K      uint32
+}
+
+// seccompArches maps AUDIT_ARCH_* to that ABI's ioctl syscall numbers.
+// Compat ABIs are listed too, so a 32-bit or x32 helper binary cannot dodge
+// the filter.
+var seccompArches = []struct {
+	arch   uint32
+	ioctls []uint32
+}{
+	{0xC000003E, []uint32{16, 0x40000000 + 514}}, // x86_64 (+ x32)
+	{0x40000003, []uint32{54}},                   // i386
+	{0xC00000B7, []uint32{29}},                   // aarch64
+	{0x40000028, []uint32{54}},                   // arm (EABI)
+	{0xC00000F3, []uint32{29}},                   // riscv64
+	{0xC0000102, []uint32{29}},                   // loongarch64
+}
+
+// tiocstiFilter is a seccomp program that fails ioctl(TIOCSTI) and
+// ioctl(TIOCLINUX) with EPERM and allows everything else.
+func tiocstiFilter() []bpfInsn {
+	type insn struct {
+		bpfInsn
+		jt, jf string // symbolic jump targets, "" = next instruction
+	}
+	var prog []insn
+	labels := map[string]int{}
+	label := func(name string) { labels[name] = len(prog) }
+	emit := func(code uint16, k uint32, jt, jf string) {
+		prog = append(prog, insn{bpfInsn{Code: code, K: k}, jt, jf})
+	}
+
+	emit(bpfLdAbsW, seccompArchOff, "", "")
+	for i, a := range seccompArches {
+		emit(bpfJeqK, a.arch, fmt.Sprintf("arch%d", i), "")
+	}
+	emit(bpfRetK, seccompRetAllow, "", "") // unknown ABI
+	for i, a := range seccompArches {
+		label(fmt.Sprintf("arch%d", i))
+		emit(bpfLdAbsW, seccompNrOff, "", "")
+		for _, nr := range a.ioctls {
+			emit(bpfJeqK, nr, "ioctl", "")
+		}
+		emit(bpfRetK, seccompRetAllow, "", "")
+	}
+	label("ioctl")
+	emit(bpfLdAbsW, seccompArg1LoOff, "", "")
+	emit(bpfJeqK, ioctlTIOCSTI, "deny", "")
+	emit(bpfJeqK, ioctlTIOCLINUX, "deny", "")
+	emit(bpfRetK, seccompRetAllow, "", "")
+	label("deny")
+	emit(bpfRetK, seccompRetErrno|errnoEPERM, "", "")
+
+	out := make([]bpfInsn, len(prog))
+	for i, in := range prog {
+		rel := func(name string) uint8 {
+			if name == "" {
+				return 0
+			}
+			off := labels[name] - i - 1
+			if off < 0 || off > 255 {
+				panic("seccomp jump out of range")
+			}
+			return uint8(off)
+		}
+		in.Jt, in.Jf = rel(in.jt), rel(in.jf)
+		out[i] = in.bpfInsn
+	}
+	return out
+}
+
+// encodeBPF serialises a program as an array of struct sock_filter in
+// little-endian byte order (the order of every architecture above).
+func encodeBPF(prog []bpfInsn) []byte {
+	b := make([]byte, 0, 8*len(prog))
+	for _, in := range prog {
+		b = binary.LittleEndian.AppendUint16(b, in.Code)
+		b = append(b, in.Jt, in.Jf)
+		b = binary.LittleEndian.AppendUint32(b, in.K)
+	}
+	return b
 }
 
 // workDirWarning flags a working directory that sits inside a hidden store.
