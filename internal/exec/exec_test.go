@@ -758,13 +758,18 @@ func TestCreatePlaceholdersAndCleanup(t *testing.T) {
 	if err := os.WriteFile(raced, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mounts, cleanup := createPlaceholders([]bwrapMount{
-		{Target: existing, Dir: true},
-		{Target: newDir, Dir: true, Create: true},
-		{Target: newFile, Create: true},
-		{Target: raced, Dir: true, Create: true},
-		{Target: filepath.Join(base, "no", "parent"), Dir: true, Create: true}, // cannot create: dropped
+	mounts, cleanup, warn := createPlaceholders(t.TempDir(), func() []bwrapMount {
+		return []bwrapMount{
+			{Target: existing, Dir: true},
+			{Target: newDir, Dir: true, Create: true},
+			{Target: newFile, Create: true},
+			{Target: raced, Dir: true, Create: true},
+			{Target: filepath.Join(base, "no", "parent"), Dir: true, Create: true}, // cannot create: dropped
+		}
 	})
+	if warn != nil {
+		t.Errorf("unexpected warning: %v", warn)
+	}
 	want := []bwrapMount{{Target: existing, Dir: true}, {Target: newDir, Dir: true, Create: true}, {Target: newFile, Create: true}, {Target: raced}}
 	if fmt.Sprint(mounts) != fmt.Sprint(want) {
 		t.Errorf("mounts:\n got %v\nwant %v", mounts, want)

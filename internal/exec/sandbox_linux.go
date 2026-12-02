@@ -33,7 +33,11 @@ func wrapSandbox(cfg SandboxConfig, argv []string) (SandboxResult, error) {
 	if err := os.Mkdir(empty, 0o500); err != nil && !os.IsExist(err) {
 		return SandboxResult{}, err
 	}
-	mounts, cleanup := createPlaceholders(planBwrapMounts(cfg, osFS{}))
+	// Planned under the placeholder lock, so that a concurrent session's
+	// placeholder is seen (and adopted) rather than raced; see placeholders.go.
+	mounts, cleanup, placeholderWarn := createPlaceholders(cfg.SessionDir, func() []bwrapMount {
+		return planBwrapMounts(cfg, osFS{})
+	})
 
 	// Run the agent through `keyhole __shim`, which restores SIGINT/SIGQUIT
 	// (ignored for the outer bwrap, see SandboxResult.IgnoreInterrupts).
@@ -63,6 +67,9 @@ func wrapSandbox(cfg SandboxConfig, argv []string) (SandboxResult, error) {
 		covered = append(covered, m.Target)
 	}
 	warnings := workDirWarning(SandboxConfig{WorkDir: cfg.WorkDir, DenyPaths: covered})
+	if placeholderWarn != nil {
+		warnings = append(warnings, placeholderWarn.Error())
+	}
 	return SandboxResult{
 		Argv:             append([]string{bw}, BwrapArgs(cfg, mounts, empty, seccompFD, inner)...),
 		Backend:          "bwrap",

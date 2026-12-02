@@ -271,56 +271,6 @@ func firstMissing(fsys linkFS, r string) (string, bool) {
 	}
 }
 
-// createPlaceholders makes the empty mount points for Create mounts and
-// returns the mounts bwrap should use plus a cleanup that removes the
-// placeholders again if they are still empty. A path keyhole cannot create
-// is dropped: the agent runs as the same user and cannot create it either.
-func createPlaceholders(mounts []bwrapMount) ([]bwrapMount, func()) {
-	var created []string
-	var out []bwrapMount
-	for _, m := range mounts {
-		if !m.Create {
-			out = append(out, m)
-			continue
-		}
-		var err error
-		if m.Dir {
-			err = os.Mkdir(m.Target, 0o700)
-		} else {
-			var f *os.File
-			if f, err = os.OpenFile(m.Target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
-				err = f.Close()
-			}
-		}
-		switch {
-		case err == nil:
-			created = append(created, m.Target)
-			out = append(out, m)
-		case os.IsExist(err):
-			if exists, isDir := (osFS{}).Stat(m.Target); exists { // appeared meanwhile
-				out = append(out, bwrapMount{Target: m.Target, Dir: isDir})
-			}
-		}
-	}
-	return out, func() {
-		for i := len(created) - 1; i >= 0; i-- {
-			removeIfEmpty(created[i])
-		}
-	}
-}
-
-// removeIfEmpty deletes an empty dir or an empty regular file, and leaves
-// anything else (e.g. a config the user wrote meanwhile) alone.
-func removeIfEmpty(p string) {
-	st, err := os.Lstat(p)
-	if err != nil {
-		return
-	}
-	if st.IsDir() || (st.Mode().IsRegular() && st.Size() == 0) {
-		_ = os.Remove(p) // fails harmlessly for a non-empty dir
-	}
-}
-
 // BwrapArgs builds a bubblewrap command line: the host root is bind-mounted,
 // then each planned credential store is covered by an empty read-only dir
 // (files by /dev/null).

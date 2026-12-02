@@ -76,6 +76,26 @@ func sessionParents() []string {
 	return out
 }
 
+// sessionDirs lists the current user's session directories (live or left
+// behind by a killed keyhole) in every session parent.
+func sessionDirs() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, parent := range sessionParents() {
+		matches, _ := filepath.Glob(filepath.Join(parent, SessionPrefix+"*"))
+		for _, d := range matches {
+			if seen[d] {
+				continue
+			}
+			seen[d] = true
+			if fi, err := os.Lstat(d); err == nil && fi.IsDir() && ownedByCurrentUser(fi) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
 // Path joins elem onto the session directory.
 func (s *Session) Path(elem ...string) string {
 	return filepath.Join(append([]string{s.Dir}, elem...)...)

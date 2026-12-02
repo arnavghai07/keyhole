@@ -399,21 +399,9 @@ func ApproveElevation(sessionDir, code string) (ElevationResponse, error) {
 // an elevation socket), for `keyhole approve` without --session.
 func FindSessions() []string {
 	var out []string
-	seen := map[string]bool{}
-	for _, parent := range sessionParents() {
-		matches, _ := filepath.Glob(filepath.Join(parent, SessionPrefix+"*"))
-		for _, d := range matches {
-			if seen[d] {
-				continue
-			}
-			seen[d] = true
-			fi, err := os.Lstat(d)
-			if err != nil || !fi.IsDir() || !ownedByCurrentUser(fi) {
-				continue
-			}
-			if _, err := os.Lstat(filepath.Join(d, SocketName)); err == nil {
-				out = append(out, d)
-			}
+	for _, d := range sessionDirs() {
+		if _, err := os.Lstat(filepath.Join(d, SocketName)); err == nil {
+			out = append(out, d)
 		}
 	}
 	return out
