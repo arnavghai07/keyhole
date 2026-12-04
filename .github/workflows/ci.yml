@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race ./...
+
+      - name: Build keyhole
+        if: runner.os != 'Windows'
+        run: go build -o "$RUNNER_TEMP/keyhole" .
+
+      # ------------------------------------------------------------ Linux --
+      - name: Install bubblewrap and allow it unprivileged user namespaces
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces through
+          # AppArmor unless a profile grants "userns" (see README).
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          if ! bwrap --unshare-pid --bind / / --dev /dev --proc /proc -- true; then
+            echo "::warning::bwrap AppArmor profile did not take effect; lifting the userns restriction"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bwrap --unshare-pid --bind / / --dev /dev --proc /proc -- true
+          fi
+          bwrap --version
+
+      - name: Live bubblewrap sandbox integration
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/linux-sandbox-e2e.sh "$RUNNER_TEMP/keyhole"
+
+      # ------------------------------------------------------------ macOS --
+      - name: Live Seatbelt sandbox integration
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/macos-seatbelt-e2e.sh "$RUNNER_TEMP/keyhole"
