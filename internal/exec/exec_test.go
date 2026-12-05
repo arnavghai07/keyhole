@@ -677,11 +677,21 @@ func TestResolvePathRealSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join(base, "dotfiles", "kube"), filepath.Join(base, ".kube")); err != nil {
 		t.Fatal(err)
 	}
+	// An unresolved temp dir exercises resolving the root itself (/var ->
+	// /private/var on macOS). Windows runners hand out 8.3 short names
+	// (C:\Users\RUNNER~1\...) that EvalSymlinks expands but resolvePath, which
+	// only follows links, leaves alone: start from the long form there.
+	rawTmp := t.TempDir()
+	if runtime.GOOS == "windows" {
+		if rawTmp, err = filepath.EvalSymlinks(rawTmp); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for in, want := range map[string]string{
-		filepath.Join(base, ".aws"):                    real,
-		filepath.Join(base, ".aws", "sub", "config"):   filepath.Join(real, "sub", "config"),
-		filepath.Join(base, ".kube", "config"):         filepath.Join(base, "dotfiles", "kube", "config"),
-		filepath.Join(t.TempDir(), "missing", "x.yml"): "",
+		filepath.Join(base, ".aws"):                  real,
+		filepath.Join(base, ".aws", "sub", "config"): filepath.Join(real, "sub", "config"),
+		filepath.Join(base, ".kube", "config"):       filepath.Join(base, "dotfiles", "kube", "config"),
+		filepath.Join(rawTmp, "missing", "x.yml"):    "",
 	} {
 		got := resolvePath(osFS{}, in)
 		if want == "" { // unresolved temp dir: compare against EvalSymlinks of the existing part

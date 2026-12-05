@@ -194,7 +194,9 @@ func TestConcurrentSessionPlaceholders(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := fmt.Sprint([]bwrapMount{{Target: aws, Dir: true}}); fmt.Sprint(mounts) != want {
+		// Targets are symlink-resolved: t.TempDir is /var/folders/... on
+		// macOS, a link to /private/var/folders/....
+		if want := fmt.Sprintf("%+v", []bwrapMount{{Target: resolvePath(osFS{}, aws), Dir: true}}); fmt.Sprintf("%+v", mounts) != want {
 			t.Fatalf("session 2 should bind over the existing placeholder: got %v, want %v", mounts, want)
 		}
 		return exit

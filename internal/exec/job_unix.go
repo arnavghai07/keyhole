@@ -90,8 +90,8 @@ func (j *jobControl) wait(pid int) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if ws.Stopped() {
-			switch ws.StopSignal() {
+		if sig, ok := stopSignal(ws); ok {
+			switch sig {
 			case syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU:
 				j.suspend()
 			}
@@ -105,6 +105,19 @@ func (j *jobControl) wait(pid int) (int, error) {
 		}
 		return ws.ExitStatus(), nil
 	}
+}
+
+// stopSignal reports whether ws is a stop (WIFSTOPPED) and by which signal.
+// It decodes the status itself because on the BSDs, darwin included, Go's
+// WaitStatus.Stopped() is false for a SIGSTOP stop (it reads that as
+// "continued"), which would make a paused child look like it exited with -1.
+// The layout (0x7f in the low byte, signal in the next) is common to Linux
+// and the BSDs.
+func stopSignal(ws syscall.WaitStatus) (syscall.Signal, bool) {
+	if uint32(ws)&0xff != 0x7f {
+		return 0, false
+	}
+	return syscall.Signal((uint32(ws) >> 8) & 0xff), true
 }
 
 // suspend mirrors a terminal stop of the child onto keyhole's own job.

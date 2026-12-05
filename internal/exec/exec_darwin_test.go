@@ -101,7 +101,10 @@ func TestDarwinSeatbeltIntegration(t *testing.T) {
 			t.Fatalf("expected /tmp to resolve through /private/tmp, got %s", real)
 		}
 		for _, argv := range [][]string{
-			{"ls", filepath.Join(home, ".kube")},
+			// A bare `ls <link>` only lstat()s the link inode, which lives in
+			// the readable $HOME; these read through it into /private/tmp.
+			{"ls", "-L", filepath.Join(home, ".kube")},
+			{"ls", filepath.Join(home, ".kube") + "/"},
 			{"cat", filepath.Join(home, ".kube", "config")},
 			{"cat", filepath.Join(real, "config")},   // the real path
 			{"cat", filepath.Join(target, "config")}, // the /tmp alias
