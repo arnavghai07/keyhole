@@ -34,8 +34,7 @@ archives:
       {{ .ProjectName }}_{{ .Version }}_{{ if eq .Os "darwin" }}macos{{ else }}{{ .Os }}{{ end }}_{{ .Arch }}
     files:
       - README.md
-      # Add LICENSE here once the repository has one; an unmatched
-      # file pattern fails the archive step.
+      - LICENSE
 
 checksum:
   name_template: checksums.txt
