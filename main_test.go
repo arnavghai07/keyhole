@@ -213,3 +213,19 @@ func TestDoctorJSON(t *testing.T) {
 		t.Errorf("unexpected argument: exit %d", code)
 	}
 }
+
+func TestVersionCommandAndFlags(t *testing.T) {
+	oldV, oldC, oldD := version, commit, date
+	t.Cleanup(func() { version, commit, date = oldV, oldC, oldD })
+	version, commit, date = "0.1.0", "abc1234", "2026-12-05T00:00:00Z"
+	want := "keyhole 0.1.0\ncommit: abc1234\nbuilt:  2026-12-05T00:00:00Z\n"
+	for _, arg := range []string{"version", "--version", "-v"} {
+		var out, errb bytes.Buffer
+		if code := run([]string{arg}, &out, &errb); code != 0 {
+			t.Fatalf("%s: exit %d, stderr %q", arg, code, errb.String())
+		}
+		if out.String() != want {
+			t.Errorf("%s: got %q, want %q", arg, out.String(), want)
+		}
+	}
+}

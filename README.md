@@ -1,11 +1,53 @@
-# keyhole (PoC)
+# keyhole
 
-Zero-dependency, read-only local auditor for AI coding agent credential and secret exposure (Claude Code, Cursor, Codex).
+[![CI](https://github.com/arnavghai07/keyhole/actions/workflows/ci.yml/badge.svg)](https://github.com/arnavghai07/keyhole/actions/workflows/ci.yml)
+
+Zero-dependency CLI that audits the credentials and secrets AI coding agents (Claude Code, Cursor, Codex) inherit from your machine, and runs them in an OS sandbox with short-lived, read-only credentials.
+
+## Installation
+
+**1. With Go** (1.27+):
+
+    go install github.com/arnavghai07/keyhole@v0.1.0
+
+**2. Prebuilt binaries:** download a static binary for Linux, macOS or Windows (amd64 / arm64) from [GitHub Releases](https://github.com/arnavghai07/keyhole/releases), check it against `checksums.txt`, and put `keyhole` on your `PATH`:
+
+    tar -xzf keyhole_0.1.0_linux_amd64.tar.gz    # or keyhole_0.1.0_macos_arm64.tar.gz, keyhole_0.1.0_windows_amd64.zip
+    sudo install keyhole /usr/local/bin/
+    keyhole version
+
+**3. Quickstart:**
+
+    keyhole doctor                 # is the sandbox backend usable? which credentials are exposed?
+    keyhole init --claude          # write .keyhole.json and register keyhole mcp with Claude Code
+    keyhole exec -- claude         # run the agent sandboxed, with downscoped credentials
+
+## How it works
+
+    host                                         keyhole exec -- claude
+    +-----------------------------+              +---------------------------------------------+
+    | credential store            |   hidden     | OS sandbox (bwrap on Linux,                 |
+    |   ~/.aws   ~/.kube   ~/.ssh |----- X ----->|             sandbox-exec on macOS)          |
+    |   ~/.config/gcloud, gh      |              |                                             |
+    +-----------------------------+              |   agent (claude, cursor, codex, ...)        |
+                 |                               |     env: AWS_*/KUBECONFIG -> session dir    |
+                 | sts assume-role (read-only)   |     ambient credential env vars stripped    |
+                 | kubectl create token          |                                             |
+                 v                               |   kh-* session dir (0700, removed on exit)  |
+    +-----------------------------+   inject     |     short-lived STS creds   (readonly)      |
+    | keyhole (outside sandbox)   |------------->|     short-lived K8s SA token (--k8s-sa)     |
+    |  - mints credentials        |              +---------------------------------------------+
+    |  - holds elevation socket   |<-------------  keyhole elevate / MCP request_elevation
+    +-----------------------------+                (asks; cannot approve itself)
+                 ^
+                 | out-of-band: [y/N] prompt or, from a second terminal,
+                 |   keyhole approve <code>
+               user  --> swaps in elevated creds for the window, then swaps back
 
 ## Quick Check
 
-    go run github.com/arnavghai07/keyhole@latest audit
-    go run github.com/arnavghai07/keyhole@latest audit --json [workspace-dir]
+    keyhole audit
+    keyhole audit --json [workspace-dir]
 
 keyhole only reads files and environment variables. It never runs external CLIs, never touches the network, and never prints a raw secret: every value is masked (e.g. `AKIA****WXYZ`).
 

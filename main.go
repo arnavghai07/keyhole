@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -20,7 +21,17 @@ import (
 	kexec "github.com/arnavghai07/keyhole/internal/exec"
 )
 
-const version = "0.2.0"
+// Build metadata, set at release time with
+//
+//	-ldflags "-X main.version=... -X main.commit=... -X main.date=..."
+//
+// A plain `go install module@vX.Y.Z` has no ldflags; buildVersion then falls
+// back to the module version and VCS info recorded by the Go toolchain.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
 
 const usage = `Usage:
   keyhole doctor [--json]
@@ -33,6 +44,7 @@ const usage = `Usage:
   keyhole elevate --reason "<why>" [--duration 10m]
   keyhole approve [--session <dir>] <code>
   keyhole mcp
+  keyhole version
 
 Commands:
   doctor    pre-flight check of the sandbox backend, terminal and ambient credentials
@@ -45,6 +57,7 @@ Commands:
   elevate   from inside a keyhole exec session, ask the user for temporary elevation
   approve   from a second terminal, approve a pending elevation with the code from its prompt
   mcp       stdio MCP server exposing the request_elevation tool to the agent
+  version   print the version, commit and build date (also --version, -v)
 `
 
 const execUsage = `Usage: keyhole exec [flags] -- <command...>
@@ -89,12 +102,51 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0
-	case "version", "--version":
-		fmt.Fprintln(stdout, "keyhole", version)
+	case "version", "--version", "-v":
+		fmt.Fprint(stdout, versionString())
 		return 0
 	}
 	fmt.Fprintf(stderr, "keyhole: unknown command %q\n\n%s", args[0], usage)
 	return 2
+}
+
+// buildVersion returns the ldflags version or, for `go install` builds, the
+// module version recorded in the binary.
+func buildVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return strings.TrimPrefix(bi.Main.Version, "v")
+	}
+	return version
+}
+
+// buildCommitDate returns the ldflags commit and date, falling back to the
+// VCS stamp recorded by the Go toolchain.
+func buildCommitDate() (string, string) {
+	c, d := commit, date
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return c, d
+	}
+	for _, s := range bi.Settings {
+		switch {
+		case s.Key == "vcs.revision" && c == "none" && s.Value != "":
+			c = s.Value
+			if len(c) > 7 {
+				c = c[:7]
+			}
+		case s.Key == "vcs.time" && d == "unknown" && s.Value != "":
+			d = s.Value
+		}
+	}
+	return c, d
+}
+
+func versionString() string {
+	c, d := buildCommitDate()
+	return fmt.Sprintf("keyhole %s\ncommit: %s\nbuilt:  %s\n", buildVersion(), c, d)
 }
 
 func runAudit(args []string, stdout, stderr io.Writer) int {
@@ -378,7 +430,7 @@ func runApprove(args []string, stdout, stderr io.Writer) int {
 
 func runMCP(stdout, stderr io.Writer) int {
 	dir := os.Getenv("KEYHOLE_SESSION_DIR")
-	err := kexec.ServeMCP(os.Stdin, stdout, version, func(r kexec.ElevationRequest) (kexec.ElevationResponse, error) {
+	err := kexec.ServeMCP(os.Stdin, stdout, buildVersion(), func(r kexec.ElevationRequest) (kexec.ElevationResponse, error) {
 		return kexec.RequestElevation(dir, r)
 	})
 	if err != nil {
