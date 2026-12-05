@@ -358,6 +358,7 @@ type KubeProvider struct {
 	SA         string   // "ns/name" for the baseline token, optional
 	ElevatedSA string   // "ns/name" minted on elevation, optional
 	Strict     bool     // no SA => empty kubeconfig instead of stripped one
+	Context    string   // kubeconfig context to use instead of current-context, optional
 
 	once   sync.Once
 	raw    []byte
@@ -386,12 +387,18 @@ func (k *KubeProvider) Render(ctx context.Context, elevated bool, dur time.Durat
 		if err != nil {
 			return EmptyKubeconfig(), "none", []string{"kubectl unavailable, session kubeconfig is empty: " + err.Error()}, nil
 		}
-		out, err := StripKubeconfig(raw, "")
+		out, err := StripKubeconfig(raw, k.Context)
 		if errors.Is(err, ErrNoKubeContext) {
+			if k.Context != "" {
+				return nil, "", nil, fmt.Errorf("--kube-context %q: %w", k.Context, err)
+			}
 			return EmptyKubeconfig(), "none (no current-context)", nil, nil
 		}
 		if err != nil {
 			return nil, "", nil, err
+		}
+		if k.Context != "" {
+			return out, "context " + k.Context + " only (ambient user)", nil, nil
 		}
 		cur, _, _, _ := pickContext(raw, "")
 		return out, "current context " + cur.Name + " only (ambient user)", nil, nil
@@ -408,8 +415,15 @@ func (k *KubeProvider) Render(ctx context.Context, elevated bool, dur time.Durat
 	if dur < kubeTokenMin {
 		dur = kubeTokenMin
 	}
-	out, err := k.Runner.Run(ctx, k.Env, "kubectl", "create", "token", name, "-n", ns,
-		"--duration="+strconv.Itoa(int(dur.Seconds()))+"s")
+	if _, _, _, err := pickContext(raw, k.Context); err != nil {
+		return nil, "", nil, fmt.Errorf("mint token for %s: %w", sa, err)
+	}
+	args := []string{"create", "token", name, "-n", ns, "--duration=" + strconv.Itoa(int(dur.Seconds())) + "s"}
+	if k.Context != "" {
+		// Mint against the same cluster the session kubeconfig points at.
+		args = append([]string{"--context", k.Context}, args...)
+	}
+	out, err := k.Runner.Run(ctx, k.Env, "kubectl", args...)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("mint token for %s: %w", sa, err)
 	}
@@ -417,7 +431,7 @@ func (k *KubeProvider) Render(ctx context.Context, elevated bool, dur time.Durat
 	if token == "" {
 		return nil, "", nil, fmt.Errorf("mint token for %s: empty token", sa)
 	}
-	cfg, err = TokenKubeconfig(raw, "", ns, name, token)
+	cfg, err = TokenKubeconfig(raw, k.Context, ns, name, token)
 	if err != nil {
 		return nil, "", nil, err
 	}

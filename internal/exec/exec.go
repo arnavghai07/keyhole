@@ -31,9 +31,19 @@ type Options struct {
 	AWSRole       string
 	K8sSA         string
 	K8sElevatedSA string
+	KubeContext   string
 	Duration      time.Duration
 	Strict        bool
 	Command       []string
+
+	// ExtraDenyPaths are additional files or dirs to hide from the agent
+	// (absolute, ~/..., or relative to WorkDir). Paths that do not exist when
+	// the session starts are skipped.
+	ExtraDenyPaths []string
+	// ConfigFile is the keyhole config the options were loaded from, if any.
+	// It is hidden from the agent too, so the agent cannot rewrite the
+	// defaults of the user's next session (e.g. swap in a broader role).
+	ConfigFile string
 
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
@@ -201,7 +211,7 @@ func Run(parent context.Context, o Options) int {
 		Region:   firstNonEmpty(lookupEnv(o.Environ, "AWS_REGION"), lookupEnv(o.Environ, "AWS_DEFAULT_REGION")),
 		Deadline: time.Now().Add(o.Duration),
 		Kube: &KubeProvider{Runner: o.runner, Env: o.Environ, SA: o.K8sSA,
-			ElevatedSA: o.K8sElevatedSA, Strict: o.Strict},
+			ElevatedSA: o.K8sElevatedSA, Strict: o.Strict, Context: o.KubeContext},
 	}
 	if o.AWSRole != "" {
 		creds.AWS = &AWSProvider{RoleARN: o.AWSRole, Runner: o.runner, Env: o.Environ, User: currentUser()}
@@ -224,11 +234,7 @@ func Run(parent context.Context, o Options) int {
 	defer revokeTimer.Stop()
 
 	// Sandbox.
-	deny, files := defaultDenyPaths(o.Home, o.Environ)
-	cfg := SandboxConfig{
-		Home: o.Home, SessionDir: sess.Dir, WorkDir: o.WorkDir, Strict: o.Strict,
-		DenyPaths: deny, FileHints: files,
-	}
+	cfg := o.sandboxConfig(sess.Dir)
 	sb := SandboxResult{Argv: o.Command, Backend: "disabled"}
 	if !o.noSandbox {
 		if sb, err = wrapSandbox(cfg, o.Command); err != nil {
@@ -267,6 +273,9 @@ func Run(parent context.Context, o Options) int {
 	fmt.Fprintf(o.Stderr, "  aws:       %s\n", grant.AWS)
 	fmt.Fprintf(o.Stderr, "  kube:      %s\n", grant.Kube)
 	fmt.Fprintf(o.Stderr, "  sandbox:   %s\n", sb.Backend)
+	if o.ConfigFile != "" {
+		fmt.Fprintf(o.Stderr, "  config:    %s\n", o.ConfigFile)
+	}
 	if !elevated && creds.CanElevate() {
 		fmt.Fprintf(o.Stderr, "  elevation: %s\n", socketNote)
 	}
@@ -325,6 +334,20 @@ func Run(parent context.Context, o Options) int {
 	s := gotSig
 	childMu.Unlock()
 	return exitCode(err, s)
+}
+
+// sandboxConfig builds the child's filesystem view: the default credential
+// stores plus extra_deny_paths and the keyhole config file.
+func (o *Options) sandboxConfig(sessionDir string) SandboxConfig {
+	deny, files := defaultDenyPaths(o.Home, o.Environ)
+	extra := o.ExtraDenyPaths
+	if o.ConfigFile != "" {
+		extra = append(append([]string{}, extra...), o.ConfigFile)
+	}
+	return SandboxConfig{
+		Home: o.Home, SessionDir: sessionDir, WorkDir: o.WorkDir, Strict: o.Strict,
+		DenyPaths: mergeDenyPaths(deny, extra, o.Home, o.WorkDir), FileHints: files,
+	}
 }
 
 func exitCode(err error, sig os.Signal) int {

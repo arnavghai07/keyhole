@@ -97,6 +97,53 @@ func defaultDenyPaths(home string, ambient []string) (paths []string, files map[
 	return paths, files
 }
 
+// mergeDenyPaths appends user-configured deny paths (extra_deny_paths and the
+// keyhole config file) to the default ones. "~/" expands to home and relative
+// paths resolve against workDir. Paths that do not exist are skipped: unlike a
+// missing ~/.aws, a missing project file is no credential store an agent could
+// plant, and a placeholder mount point in the project tree would show up in
+// `git status` (and in the agent's next `git add -A`). Filesystem roots and
+// the working directory or its ancestors are ignored: hiding them would hide
+// the project the agent works on.
+func mergeDenyPaths(base, extra []string, home, workDir string) []string {
+	out := append([]string{}, base...)
+	seen := map[string]bool{}
+	for _, p := range base {
+		seen[p] = true
+	}
+	for _, p := range extra {
+		p = strings.TrimSpace(p)
+		switch {
+		case p == "":
+			continue
+		case p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`):
+			if home == "" {
+				continue
+			}
+			p = filepath.Join(home, strings.TrimLeft(p[1:], `/\`))
+		case !filepath.IsAbs(p):
+			if workDir == "" {
+				continue
+			}
+			p = filepath.Join(workDir, p)
+		}
+		p = filepath.Clean(p)
+		if filepath.Dir(p) == p || seen[p] || (workDir != "" && within(workDir, p)) {
+			continue // a root, a duplicate, or the project dir itself (or an ancestor)
+		}
+		if _, err := os.Lstat(p); err != nil {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// BwrapFailureHint is bwrapFailureHint for callers outside the package
+// (keyhole doctor).
+func BwrapFailureHint(stderr string) string { return bwrapFailureHint(stderr) }
+
 // within reports whether p is base or inside it.
 func within(p, base string) bool {
 	rel, err := filepath.Rel(base, p)

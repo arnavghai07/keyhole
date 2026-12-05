@@ -20,15 +20,27 @@ Checks what an AI coding agent inherits in your local environment:
 
 `--json` emits `{"tool","version":"2","findings":[...],"summary":{...}}` for CI and scripting.
 
+## Pre-flight check
+
+    keyhole doctor [--json]
+
+Prints `[OK]` / `[WARN]` / `[FAIL]` lines with a fix for each problem, and exits 1 if any check fails:
+- **Sandbox backend**: on Linux, `bwrap` is installed and can create unprivileged user namespaces (`bwrap --ro-bind / / true`). On Ubuntu 24.04+ it prints the AppArmor profile that fixes the userns restriction. On macOS, `sandbox-exec` works and `/tmp` is writable for `kh-*` session sockets. On Windows it says that filesystem masking is unavailable (env/credential scoping only).
+- **Terminal**: inside tmux or GNU screen (`TMUX` / `STY`), approve elevation from another terminal with `keyhole approve <code>` instead of the inline prompt.
+- **Ambient credentials**: whether `~/.aws/credentials`, `~/.kube/config`, `~/.ssh/id_*`, `~/.config/gcloud` and `~/.config/gh` exist (never their contents), and whether the `aws` and `kubectl` CLIs are installed.
+- **Config**: which `.keyhole.json` is loaded, or why it is invalid.
+
+`--json` emits `{"tool","version":"1","os","arch","checks":[{"id","category","status","title","detail","fix"}],"summary":{"ok","warn","fail"}}`.
+
 ## Run an agent with downscoped credentials
 
     keyhole exec --aws-role arn:aws:iam::123456789012:role/Dev --k8s-sa dev/agent -- claude
 
-`keyhole exec [--profile readonly|elevated] [--aws-role <arn>] [--k8s-sa <ns/sa>] [--k8s-elevated-sa <ns/sa>] [--duration 1h] [--strict] -- <command...>`
+`keyhole exec [--profile readonly|elevated] [--aws-role <arn>] [--k8s-sa <ns/sa>] [--k8s-elevated-sa <ns/sa>] [--kube-context <ctx>] [--duration 1h] [--strict] [--no-config] -- <command...>`
 
 - **Ephemeral session**: credentials live in a mode-0700 `kh-*` dir (under `/tmp` on Unix, so the elevation socket stays within macOS's 104-byte `AF_UNIX` path limit) that is removed when the command exits (including SIGINT/SIGTERM/SIGHUP). `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `KUBECONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG` and `KEYHOLE_SESSION_DIR` point into it.
 - **AWS**: `--aws-role` is assumed via `aws sts assume-role`. With `--profile readonly` (the default), an inline session policy limits the session to `Describe*`/`Get*`/`List*` and explicitly denies secret-bearing reads such as `secretsmanager:GetSecretValue`, `ssm:GetParameter*`, Lambda function configuration (environment variables), ECS task definitions, EC2 console output and S3 object contents (`s3:GetObject*` data, not bucket metadata). Without `--aws-role` the child gets **no** AWS access: ambient key/profile/container env vars are stripped and IMDS is disabled.
-- **Kubernetes**: `--k8s-sa ns/sa` mints a short-lived token (`kubectl create token`) into a standalone single-context kubeconfig. Without it, the kubeconfig is stripped to the current context only, or is empty with `--strict`.
+- **Kubernetes**: `--kube-context <ctx>` picks a context other than the current one. `--k8s-sa ns/sa` mints a short-lived token (`kubectl create token`) into a standalone single-context kubeconfig. Without it, the kubeconfig is stripped to the current context only, or is empty with `--strict`.
 - **Filesystem isolation**: `~/.aws`, `~/.kube`, `~/.ssh`, `~/.config/gcloud`, `~/.config/gh` (plus any custom paths named by the ambient env) are hidden with `sandbox-exec` on macOS and `bwrap` on Linux, both by their own path and by their symlink-resolved real path (dotfiles repos, `/tmp` → `/private/tmp`). Stores that do not exist yet are covered too, so the agent cannot plant e.g. `~/.aws/config` with a `credential_process` for your next unsandboxed session (on Linux keyhole creates an empty placeholder mount point and removes it on exit). On Windows only the env-level protections apply; keyhole prints a warning saying so. `--strict` refuses to run without an OS sandbox.
 - **Linux terminal handling**: bwrap runs without `--new-session`, so TUIs keep `/dev/tty` and Ctrl-C reaches the agent instead of killing the sandbox. A seccomp filter blocks `TIOCSTI`/`TIOCLINUX` keystroke injection instead. If bwrap cannot create namespaces, keyhole says so before starting the agent. On Ubuntu 24.04+ that usually means unprivileged user namespaces are restricted by AppArmor; allow them for bwrap with a profile such as `/etc/apparmor.d/bwrap`, then `sudo systemctl reload apparmor`:
 
@@ -46,3 +58,24 @@ Checks what an AI coding agent inherits in your local environment:
 MCP config for the agent (e.g. `.mcp.json`):
 
     {"mcpServers": {"keyhole": {"command": "keyhole", "args": ["mcp"]}}}
+
+## Configuration
+
+    keyhole init [--aws-role <arn>] [--kube-context <ctx>] [--duration 1h] [--strict] [--claude] [--force]
+
+`keyhole exec` reads defaults from `.keyhole.json` in the current directory, or else from `~/.config/keyhole/config.json` (`$XDG_CONFIG_HOME/keyhole/config.json`). The files are not merged. Explicit flags always win, and `--no-config` ignores both files.
+
+    {
+      "aws_role_arn": "arn:aws:iam::123456789012:role/Dev",
+      "aws_session_duration": "1h",
+      "kube_context": "dev",
+      "extra_deny_paths": [".env", "terraform.tfstate", "~/.config/op"],
+      "strict": false
+    }
+
+- `aws_role_arn`, `kube_context`, `aws_session_duration` and `strict` are the defaults for `--aws-role`, `--kube-context`, `--duration` and `--strict`. An empty string means unset.
+- `extra_deny_paths` adds files or dirs to the paths hidden by bwrap / sandbox-exec. Relative paths resolve against the working directory and `~/` against your home. A path that does not exist when the session starts is skipped, so no placeholder ends up in your repo. The working directory itself is never hidden.
+- Unknown keys are an error, so a typo cannot silently drop a setting. Keys that start with `_` are comments.
+- The config file that was loaded is shown in the session banner and is hidden from the agent too, so the agent cannot rewrite the defaults of your next session. If a project has no `.keyhole.json`, the agent can still create one, so check the `config:` line when a session starts.
+
+`keyhole init` writes `.keyhole.json` with safe defaults (`extra_deny_paths` covers `.env`, `.env.local` and Terraform state), filled in from any flags you pass. It does not overwrite an existing file unless you pass `--force`. `--claude` registers the MCP server for Claude Code: it adds `mcpServers.keyhole` to `.mcp.json` and `"keyhole"` to `enabledMcpjsonServers` in `.claude/settings.json`, keeping every existing key.
