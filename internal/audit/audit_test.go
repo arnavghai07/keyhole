@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,12 +15,13 @@ import (
 // Fake secrets are assembled at runtime so the repository itself never
 // contains strings that look like real credentials.
 var (
+	fakeRandom    = "aB3dE5fG7hJ9kL2mN4pQ" + "6rS8tU1vW0xYzA9bC8dE7fG6hK5j" // 48 base62 chars
 	fakeAKIA      = "AKIA" + "TESTSTATICKEY123"
 	fakeASIA      = "ASIA" + "TESTSESSIONKEY99"
 	fakeGHP       = "ghp_" + strings.Repeat("a1B2", 9)
 	fakeFineGrain = "github_pat_" + strings.Repeat("Zz9_", 8)
 	fakeAnthropic = "sk-ant-" + "api03-" + strings.Repeat("Q7w", 10)
-	fakeOpenAI    = "sk-proj-" + strings.Repeat("Op3n", 8)
+	fakeOpenAI    = "sk-proj-" + fakeRandom[:44]
 	fakeJWT       = "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0" + "." + "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 )
 
@@ -333,6 +335,57 @@ func TestScanSecretsDoesNotDoubleCountAnthropicAsOpenAI(t *testing.T) {
 	ms := ScanSecrets("key=" + fakeAnthropic)
 	if len(ms) != 1 || ms[0].Kind != "Anthropic API key" {
 		t.Fatalf("got %+v", ms)
+	}
+}
+
+func TestOpenAIKeyDetection(t *testing.T) {
+	marked := fakeRandom[:20] + "T3Blbk" + "FJ" + fakeRandom[20:40]
+	urlSafe := fakeRandom[:15] + "_" + fakeRandom[15:30] + "-" + fakeRandom[30:]
+	keys := map[string]string{
+		"legacy":                    "sk-" + fakeRandom,
+		"legacy with marker":        "sk-" + marked,
+		"project":                   "sk-proj-" + urlSafe,
+		"project with marker":       "sk-proj-" + urlSafe + "T3Blbk" + "FJ" + urlSafe,
+		"service account":           "sk-svcacct-" + urlSafe,
+		"admin":                     "sk-admin-" + urlSafe,
+		"None":                      "sk-None-" + urlSafe,
+		"named service account":     "sk-my-service-" + marked,
+		"32 hex, compatible vendor": "sk-" + "0f1e2d3c4b5a6978" + "8796a5b4c3d2e1f0",
+	}
+	for name, k := range keys {
+		for _, format := range []string{
+			"%s", "OPENAI_API_KEY=%s", `{"key":"%s"}`, `line\n%s\nnext`, `\u003d%s`,
+			"?key%%3D%s&x=1", `\u001b[32m%s\u001b[0m`, "Bearer %s.",
+		} {
+			text := fmt.Sprintf(format, k)
+			ms := ScanSecrets(text)
+			if len(ms) != 1 || ms[0].Kind != "OpenAI API key" || ms[0].Masked != MaskSecret(k) {
+				t.Errorf("%s in %q: got %+v", name, format, ms)
+			}
+		}
+	}
+	if ms := ScanSecrets(keys["legacy"] + " " + keys["project"]); len(ms) != 2 {
+		t.Errorf("adjacent keys: got %+v", ms)
+	}
+
+	for _, s := range []string{
+		// Shapes seen in real transcripts: "sk-" inside a word, and slugs.
+		"multi-task-agent-tool-config-permission-systems",
+		"see 12/risk-assessment-for-distributed-systems",
+		"feature/sk-yaml-parser-fixes-to-be-merged-3ab1",
+		"https://example.com/sk-learn-pipeline-tutorial-part-2024",
+		"task-" + fakeRandom,
+		"sk-123e4567-e89b-12d3-a456-426614174000",
+		"sk-proj-my-new-project-with-a-long-name-and-id-1fl5",
+		"sk-proj-My-New-Project-With-A-Long-Name-And-Id-1fl5",
+		"sk-" + strings.Repeat("x", 48),
+		"sk-proj-" + strings.Repeat("Xx0", 16),
+		"sk-averyveryverylongidentifierwithoutanydigits",
+		"sk-" + fakeRandom[:20],
+	} {
+		if ms := ScanSecrets(s); len(ms) != 0 {
+			t.Errorf("false positive on %q: %+v", s, ms)
+		}
 	}
 }
 

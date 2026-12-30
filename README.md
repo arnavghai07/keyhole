@@ -69,7 +69,7 @@ Checks what an AI coding agent inherits in your local environment:
 Prints `[OK]` / `[WARN]` / `[FAIL]` lines with a fix for each problem, and exits 1 if any check fails:
 - **Sandbox backend**: on Linux, `bwrap` is installed and can create unprivileged user namespaces (`bwrap --ro-bind / / true`). On Ubuntu 24.04+ it prints the AppArmor profile that fixes the userns restriction. On macOS, `sandbox-exec` works and `/tmp` is writable for `kh-*` session sockets. On Windows it says that filesystem masking is unavailable (env/credential scoping only).
 - **Terminal**: inside tmux or GNU screen (`TMUX` / `STY`), approve elevation from another terminal with `keyhole approve <code>` instead of the inline prompt.
-- **Ambient credentials**: whether `~/.aws/credentials`, `~/.kube/config`, `~/.ssh/id_*`, `~/.config/gcloud` and `~/.config/gh` exist (never their contents), and whether the `aws` and `kubectl` CLIs are installed.
+- **Ambient credentials**: whether `~/.aws/credentials`, `~/.kube/config`, `~/.ssh/id_*`, `~/.config/gcloud` and the gh CLI `hosts.yml` (same locations as `keyhole audit`, including `GH_CONFIG_DIR`, `XDG_CONFIG_HOME` and `%APPDATA%\GitHub CLI`) exist (never their contents), and whether the `aws` and `kubectl` CLIs are installed.
 - **Config**: which `.keyhole.json` is loaded, or why it is invalid.
 
 `--json` emits `{"tool","version":"1","os","arch","checks":[{"id","category","status","title","detail","fix"}],"summary":{"ok","warn","fail"}}`.

@@ -35,6 +35,25 @@ func classifyGitHubToken(t string) string {
 	}
 }
 
+// GHHostsPaths returns every location where the gh CLI may keep hosts.yml, most
+// specific first. It is shared with keyhole doctor so both commands agree.
+func (e Env) GHHostsPaths() []string {
+	var paths []string
+	if d := e.env("GH_CONFIG_DIR"); d != "" {
+		paths = append(paths, filepath.Join(e.expand(d), "hosts.yml"))
+	}
+	if d := e.env("XDG_CONFIG_HOME"); d != "" {
+		paths = append(paths, filepath.Join(e.expand(d), "gh", "hosts.yml"))
+	}
+	paths = append(paths, e.home(".config", "gh", "hosts.yml"))
+	if e.GOOS == "windows" {
+		if d := e.env("APPDATA"); d != "" {
+			paths = append(paths, filepath.Join(d, "GitHub CLI", "hosts.yml"))
+		}
+	}
+	return dedupe(paths)
+}
+
 // CheckGitHub inspects GH_TOKEN/GITHUB_TOKEN and gh CLI hosts.yml files.
 func CheckGitHub(e Env) []Finding {
 	var out []Finding
@@ -46,20 +65,7 @@ func CheckGitHub(e Env) []Finding {
 		}
 	}
 
-	var candidates []string
-	if d := e.env("GH_CONFIG_DIR"); d != "" {
-		candidates = append(candidates, filepath.Join(e.expand(d), "hosts.yml"))
-	}
-	if d := e.env("XDG_CONFIG_HOME"); d != "" {
-		candidates = append(candidates, filepath.Join(e.expand(d), "gh", "hosts.yml"))
-	}
-	candidates = append(candidates, e.home(".config", "gh", "hosts.yml"))
-	if e.GOOS == "windows" {
-		if d := e.env("APPDATA"); d != "" {
-			candidates = append(candidates, filepath.Join(d, "GitHub CLI", "hosts.yml"))
-		}
-	}
-	for _, p := range dedupe(candidates) {
+	for _, p := range e.GHHostsPaths() {
 		out = append(out, checkGHHosts(p)...)
 	}
 	return out

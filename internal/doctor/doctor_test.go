@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/arnavghai07/keyhole/internal/audit"
 )
 
 // fakeEnv returns an Env with no tools installed and an empty home.
@@ -237,6 +239,52 @@ func TestAmbientCredentials(t *testing.T) {
 	_ = WriteJSON(&buf, r)
 	if strings.Contains(buf.String(), "SECRET-VALUE") {
 		t.Error("doctor must never print file contents")
+	}
+}
+
+func TestGHLoginMatchesAudit(t *testing.T) {
+	for _, tc := range []struct {
+		name, goos, envVar, envDir, file string
+		want                             Status
+		detail                           string
+	}{
+		{"none", "windows", "", "", "", OK, ""},
+		{"default", "linux", "", "", ".config/gh/hosts.yml", Warn, "hidden from agents"},
+		{"config dir without login", "linux", "", "", ".config/gh/config.yml", OK, ""},
+		{"GH_CONFIG_DIR", "linux", "GH_CONFIG_DIR", "custom", "custom/hosts.yml", Warn, "hidden from agents"},
+		{"XDG_CONFIG_HOME", "linux", "XDG_CONFIG_HOME", "xdg", "xdg/gh/hosts.yml", Warn, "~/xdg/gh is NOT hidden"},
+		{"APPDATA", "windows", "APPDATA", "AppData/Roaming", "AppData/Roaming/GitHub CLI/hosts.yml", Warn, "NOT hidden by keyhole exec on windows"},
+		{"APPDATA off Windows", "linux", "APPDATA", "AppData/Roaming", "AppData/Roaming/GitHub CLI/hosts.yml", OK, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fakeEnv(t, tc.goos)
+			e.Getenv = func(k string) string {
+				if tc.envVar != "" && k == tc.envVar {
+					return filepath.Join(e.Home, filepath.FromSlash(tc.envDir))
+				}
+				return ""
+			}
+			if tc.file != "" {
+				full := filepath.Join(e.Home, filepath.FromSlash(tc.file))
+				if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte("github.com:\n    user: octo\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := find(t, Run(e), "credentials.gh")
+			if c.Status != tc.want || !strings.Contains(c.Detail, tc.detail) {
+				t.Errorf("got %+v, want status %s, detail containing %q", c, tc.want, tc.detail)
+			}
+			if tc.want == Warn && !strings.Contains(c.Title, "~/"+tc.file) {
+				t.Errorf("title %q does not name %s", c.Title, tc.file)
+			}
+			audited := audit.CheckGitHub(audit.Env{Home: e.Home, GOOS: e.GOOS, Getenv: e.Getenv})
+			if (len(audited) > 0) != (c.Status == Warn) {
+				t.Errorf("doctor says %s but audit found %+v", c.Status, audited)
+			}
+		})
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arnavghai07/keyhole/internal/audit"
 	"github.com/arnavghai07/keyhole/internal/config"
 	kexec "github.com/arnavghai07/keyhole/internal/exec"
 )
@@ -305,7 +306,6 @@ func credentialChecks(e Env, add func(Check)) {
 		{"credentials.aws", filepath.Join(".aws", "credentials")},
 		{"credentials.kube", filepath.Join(".kube", "config")},
 		{"credentials.gcloud", filepath.Join(".config", "gcloud")},
-		{"credentials.gh", filepath.Join(".config", "gh")},
 	} {
 		p := filepath.Join(e.Home, s.rel)
 		if _, err := os.Stat(p); err != nil {
@@ -317,6 +317,8 @@ func credentialChecks(e Env, add func(Check)) {
 			Detail: "readable by any process you start outside keyhole exec; " + hidden,
 			Fix:    "run agents through keyhole exec; keyhole audit shows what the file grants"})
 	}
+
+	ghCheck(e, hidden, add)
 
 	matches, _ := filepath.Glob(filepath.Join(e.Home, ".ssh", "id_*"))
 	var keys []string
@@ -333,6 +335,46 @@ func credentialChecks(e Env, add func(Check)) {
 		Title:  fmt.Sprintf("%d SSH private key(s): %s", len(keys), strings.Join(keys, ", ")),
 		Detail: hidden + "; an inherited SSH_AUTH_SOCK still lets the agent use loaded keys",
 		Fix:    "run agents through keyhole exec; protect keys with a passphrase (ssh-keygen -p -f <key>)"})
+}
+
+// ghCheck looks for gh CLI logins in the same places as keyhole audit.
+func ghCheck(e Env, hidden string, add func(Check)) {
+	var found, exposed []string
+	for i, p := range (audit.Env{Home: e.Home, GOOS: e.GOOS, Getenv: e.Getenv}).GHHostsPaths() {
+		if st, err := os.Stat(p); err != nil || st.IsDir() {
+			continue
+		}
+		found = append(found, tildePath(e.Home, p))
+		// keyhole exec hides ~/.config/gh and $GH_CONFIG_DIR (listed first), but
+		// not $XDG_CONFIG_HOME/gh.
+		inDenyList := filepath.Dir(p) == filepath.Join(e.Home, ".config", "gh") ||
+			i == 0 && strings.TrimSpace(e.Getenv("GH_CONFIG_DIR")) != ""
+		if !inDenyList {
+			exposed = append(exposed, tildePath(e.Home, filepath.Dir(p)))
+		}
+	}
+	if len(found) == 0 {
+		add(Check{ID: "credentials.gh", Category: "credentials", Status: OK, Title: "no gh CLI hosts.yml found"})
+		return
+	}
+	c := Check{ID: "credentials.gh", Category: "credentials", Status: Warn,
+		Title:  "gh CLI login: " + strings.Join(found, ", ") + " exists",
+		Detail: "readable by any process you start outside keyhole exec; " + hidden,
+		Fix:    "run agents through keyhole exec; keyhole audit shows what the file grants"}
+	if len(exposed) > 0 && (e.GOOS == "linux" || e.GOOS == "darwin") {
+		dirs := strings.Join(exposed, ", ")
+		c.Detail = dirs + " is NOT hidden by keyhole exec by default"
+		c.Fix = "add " + dirs + " to extra_deny_paths in the keyhole config, then run agents through keyhole exec"
+	}
+	add(c)
+}
+
+// tildePath abbreviates paths under home to ~/...
+func tildePath(home, p string) string {
+	if rel, err := filepath.Rel(home, p); err == nil && filepath.IsLocal(rel) {
+		return "~/" + filepath.ToSlash(rel)
+	}
+	return p
 }
 
 // --------------------------------------------------------------- CLIs ----

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -226,6 +227,47 @@ func TestVersionCommandAndFlags(t *testing.T) {
 		}
 		if out.String() != want {
 			t.Errorf("%s: got %q, want %q", arg, out.String(), want)
+		}
+	}
+}
+
+func TestBuildMetadataFallback(t *testing.T) {
+	oldV, oldC, oldD := version, commit, date
+	t.Cleanup(func() { version, commit, date = oldV, oldC, oldD })
+
+	info := func(mod string, settings ...string) *debug.BuildInfo {
+		bi := &debug.BuildInfo{Main: debug.Module{Version: mod}}
+		for i := 0; i < len(settings); i += 2 {
+			bi.Settings = append(bi.Settings, debug.BuildSetting{Key: settings[i], Value: settings[i+1]})
+		}
+		return bi
+	}
+	const rev, when = "0123456789abcdef0123456789abcdef01234567", "2026-12-05T10:11:12Z"
+	defaults := [3]string{"dev", "none", "unknown"}
+	for _, tc := range []struct {
+		name    string
+		ldflags [3]string
+		bi      *debug.BuildInfo
+		want    [3]string
+	}{
+		{"no build info", defaults, nil, defaults},
+		{"devel without vcs", defaults, info("(devel)"), defaults},
+		{"checkout", defaults, info("(devel)", "vcs.revision", rev, "vcs.time", when, "vcs.modified", "false"),
+			[3]string{"dev", "0123456", when}},
+		{"dirty checkout, settings in any order", defaults, info("(devel)", "vcs.modified", "true", "vcs.time", when, "vcs.revision", rev),
+			[3]string{"dev", "0123456-dirty", when}},
+		{"go install of a tag", defaults, info("v0.1.0"),
+			[3]string{"0.1.0", "not recorded (go install of v0.1.0)", "not recorded (go install of v0.1.0)"}},
+		{"go install of a pseudo-version", defaults, info("v0.1.1-0.20261205101112-abcdef123456"),
+			[3]string{"0.1.1-0.20261205101112-abcdef123456", "abcdef1", when}},
+		{"ldflags win", [3]string{"0.2.0", "fedcba9", "2027-01-01T00:00:00Z"},
+			info("v0.1.0", "vcs.revision", rev, "vcs.time", when, "vcs.modified", "true"),
+			[3]string{"0.2.0", "fedcba9", "2027-01-01T00:00:00Z"}},
+	} {
+		version, commit, date = tc.ldflags[0], tc.ldflags[1], tc.ldflags[2]
+		v, c, d := buildMetadata(tc.bi)
+		if got := [3]string{v, c, d}; got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -25,8 +26,8 @@ import (
 //
 //	-ldflags "-X main.version=... -X main.commit=... -X main.date=..."
 //
-// A plain `go install module@vX.Y.Z` has no ldflags; buildVersion then falls
-// back to the module version and VCS info recorded by the Go toolchain.
+// A plain `go install module@vX.Y.Z` has no ldflags; buildMetadata then
+// falls back to what the Go toolchain recorded in the binary.
 var (
 	version = "dev"
 	commit  = "none"
@@ -113,40 +114,71 @@ func run(args []string, stdout, stderr io.Writer) int {
 // buildVersion returns the ldflags version or, for `go install` builds, the
 // module version recorded in the binary.
 func buildVersion() string {
-	if version != "dev" {
-		return version
-	}
-	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
-		return strings.TrimPrefix(bi.Main.Version, "v")
-	}
-	return version
+	bi, _ := debug.ReadBuildInfo()
+	v, _, _ := buildMetadata(bi)
+	return v
 }
 
-// buildCommitDate returns the ldflags commit and date, falling back to the
-// VCS stamp recorded by the Go toolchain.
-func buildCommitDate() (string, string) {
-	c, d := commit, date
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return c, d
+// pseudoVersionRe matches the commit time and hash that end a pseudo-version,
+// e.g. v0.1.1-0.20261205101112-abcdef123456.
+var pseudoVersionRe = regexp.MustCompile(`[-.](\d{14})-([0-9a-f]{12})(?:\+.*)?$`)
+
+// buildMetadata returns the version, commit and date, filling in whatever
+// ldflags did not set from bi (which may be nil).
+//
+// Go stamps vcs.* settings only when building inside a repository checkout.
+// `go install module@version` builds from the module cache, so there the commit
+// is known only for pseudo-versions; for a tag, the tag itself is reported.
+func buildMetadata(bi *debug.BuildInfo) (v, c, d string) {
+	v, c, d = version, commit, date
+	if bi == nil {
+		return v, c, d
 	}
+	mod := bi.Main.Version
+	if mod == "(devel)" {
+		mod = ""
+	}
+	if v == "dev" && mod != "" {
+		v = strings.TrimPrefix(mod, "v")
+	}
+
+	vcs := map[string]string{}
 	for _, s := range bi.Settings {
-		switch {
-		case s.Key == "vcs.revision" && c == "none" && s.Value != "":
-			c = s.Value
-			if len(c) > 7 {
-				c = c[:7]
-			}
-		case s.Key == "vcs.time" && d == "unknown" && s.Value != "":
-			d = s.Value
+		vcs[s.Key] = s.Value
+	}
+	rev, when := vcs["vcs.revision"], vcs["vcs.time"]
+	if m := pseudoVersionRe.FindStringSubmatch(mod); m != nil && rev == "" {
+		rev = m[2]
+		if t, err := time.Parse("20060102150405", m[1]); err == nil {
+			when = t.Format(time.RFC3339)
 		}
 	}
-	return c, d
+	if c == "none" {
+		switch {
+		case rev != "":
+			c = rev[:min(len(rev), 7)]
+			if vcs["vcs.modified"] == "true" {
+				c += "-dirty"
+			}
+		case mod != "":
+			c = "not recorded (go install of " + mod + ")"
+		}
+	}
+	if d == "unknown" {
+		switch {
+		case when != "":
+			d = when
+		case mod != "":
+			d = "not recorded (go install of " + mod + ")"
+		}
+	}
+	return v, c, d
 }
 
 func versionString() string {
-	c, d := buildCommitDate()
-	return fmt.Sprintf("keyhole %s\ncommit: %s\nbuilt:  %s\n", buildVersion(), c, d)
+	bi, _ := debug.ReadBuildInfo()
+	v, c, d := buildMetadata(bi)
+	return fmt.Sprintf("keyhole %s\ncommit: %s\nbuilt:  %s\n", v, c, d)
 }
 
 func runAudit(args []string, stdout, stderr io.Writer) int {
