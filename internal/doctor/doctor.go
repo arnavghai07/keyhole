@@ -142,7 +142,7 @@ func sandboxChecks(e Env, add func(Check)) {
 			Title: "OS filesystem masking is unavailable on Windows",
 			Detail: "keyhole exec still strips credential env vars and points the AWS/kube/gh/gcloud CLIs at " +
 				"the session dir (env/credential scoping only), but files under %USERPROFILE%\\.aws, .kube, " +
-				".ssh, .config\\gcloud and .config\\gh stay readable by the agent. --strict refuses to run.",
+				".ssh, .config\\gcloud, .config\\gh, .npmrc and .git-credentials stay readable by the agent. --strict refuses to run.",
 			Fix: "for filesystem isolation run the agent in WSL2 with bubblewrap, in Windows Sandbox, or under a separate Windows account"})
 	default:
 		add(Check{ID: "sandbox.backend", Category: "sandbox", Status: Warn,
@@ -170,7 +170,7 @@ func linuxSandbox(e Env, add func(Check)) {
 	if err != nil {
 		add(Check{ID: "sandbox.bwrap", Category: "sandbox", Status: Fail,
 			Title:  "bubblewrap (bwrap) not found in $PATH",
-			Detail: "keyhole exec cannot hide ~/.aws, ~/.kube, ~/.ssh, ~/.config/gcloud or ~/.config/gh from the agent",
+			Detail: "keyhole exec cannot hide ~/.aws, ~/.kube, ~/.ssh, ~/.config/gcloud, ~/.config/gh, ~/.npmrc or ~/.git-credentials from the agent",
 			Fix:    "install bubblewrap: sudo apt install bubblewrap (dnf/pacman/zypper install bubblewrap)"})
 		return
 	}

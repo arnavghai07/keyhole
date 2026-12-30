@@ -84,6 +84,25 @@ func TestDarwinSeatbeltIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("credential files are unreadable and cannot be created", func(t *testing.T) {
+		for _, name := range []string{".npmrc", ".git-credentials"} {
+			home := t.TempDir()
+			p := filepath.Join(home, name)
+			if code, out := seatbeltRun(t, home, nil, "/bin/sh", "-c", `echo pwn > "$1"`, "sh", p); code == 0 {
+				t.Errorf("creating %s was not denied:\n%s", p, out)
+			}
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Errorf("%s was created on the host: %v", p, err)
+			}
+			if err := os.WriteFile(p, []byte(secret), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if code, out := seatbeltRun(t, home, nil, "cat", p); code == 0 || strings.Contains(out, secret) {
+				t.Errorf("cat %s was not denied (exit %d):\n%s", p, code, out)
+			}
+		}
+	})
+
 	t.Run("symlinked deny target under /tmp is blocked", func(t *testing.T) {
 		home := t.TempDir()
 		target := tmpDir(t, "khci-kube-")

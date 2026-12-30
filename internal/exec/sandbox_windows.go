@@ -16,7 +16,7 @@ func wrapSandbox(cfg SandboxConfig, argv []string) (SandboxResult, error) {
 	return SandboxResult{Argv: argv, Backend: "env-only", Warnings: []string{
 		"Windows: no OS-level filesystem isolation. Credential env vars were stripped and CLI lookups " +
 			"redirected to the session dir, but files under %USERPROFILE%\\.aws, .kube, .ssh, " +
-			".config\\gcloud and .config\\gh are still readable by the agent. For real isolation run the " +
+			".config\\gcloud, .config\\gh, .npmrc and .git-credentials are still readable by the agent. For real isolation run the " +
 			"agent under a separate Windows account, in Windows Sandbox, or in WSL2 with bubblewrap.",
 	}}, nil
 }

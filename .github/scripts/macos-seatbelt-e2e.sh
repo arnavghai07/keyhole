@@ -35,6 +35,17 @@ expect_denied "cat ~/.aws/credentials"
 if grep -q "$CANARY" "$TMP/out"; then fail "credential contents leaked"; fi
 pass "~/.aws/credentials is denied by sandbox-exec"
 
+printf '//registry.npmjs.org/:_authToken=%s\n' "$CANARY" >"$HOME/.npmrc"
+printf 'https://octo:%s@github.com\n' "$CANARY" >"$HOME/.git-credentials"
+for p in .npmrc .git-credentials; do
+	if kexec cat "$HOME/$p" >"$TMP/out"; then fail "cat ~/$p succeeded"; fi
+	expect_denied "cat ~/$p"
+	if grep -q "$CANARY" "$TMP/out"; then fail "~/$p contents leaked"; fi
+	if kexec sh -c 'echo pwn > "$1"' sh "$HOME/$p"; then fail "writing ~/$p succeeded"; fi
+	expect_denied "writing ~/$p"
+done
+pass "~/.npmrc and ~/.git-credentials are denied by sandbox-exec"
+
 # 2. Symlinked ~/.kube -> /tmp/... (really /private/tmp/...) is denied. -----
 printf 'apiVersion: v1\n# %s\n' "$CANARY" >"$KUBE_TARGET/config"
 ln -s "$KUBE_TARGET" "$HOME/.kube"
