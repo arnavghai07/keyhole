@@ -10,11 +10,11 @@ Zero-dependency CLI that audits the credentials and secrets AI coding agents (Cl
 
 **1. With Go** (1.27+):
 
-    go install github.com/arnavghai07/keyhole@v0.1.0
+    go install github.com/arnavghai07/keyhole@v0.1.2
 
 **2. Prebuilt binaries:** download a static binary for Linux, macOS or Windows (amd64 / arm64) from [GitHub Releases](https://github.com/arnavghai07/keyhole/releases), check it against `checksums.txt`, and put `keyhole` on your `PATH`:
 
-    tar -xzf keyhole_0.1.0_linux_amd64.tar.gz    # or keyhole_0.1.0_macos_arm64.tar.gz, keyhole_0.1.0_windows_amd64.zip
+    tar -xzf keyhole_0.1.2_linux_amd64.tar.gz    # or keyhole_0.1.2_macos_arm64.tar.gz, keyhole_0.1.2_windows_amd64.zip
     sudo install keyhole /usr/local/bin/
     keyhole version
 
