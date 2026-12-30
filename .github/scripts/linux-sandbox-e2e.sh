@@ -51,16 +51,37 @@ if kexec sh -c 'test -d "$1" && mkdir -p "$1/sso"' sh "$HOME/.aws"; then fail "m
 grep -qi "read-only file system" "$ERR" || { show; fail "mkdir failed, but not with EROFS"; }
 if kexec sh -c 'echo "credential_process = /tmp/evil" > "$1"' sh "$HOME/.aws/config"; then fail "writing ~/.aws/config succeeded"; fi
 grep -qi "read-only file system" "$ERR" || { show; fail "write failed, but not with EROFS"; }
-for p in .aws .kube .ssh .config; do
+for p in .aws .kube .ssh .config .npmrc .git-credentials; do
 	[ ! -e "$HOME/$p" ] || fail "placeholder ~/$p was left behind on the host"
 done
 pass "missing ~/.aws cannot be created and placeholders are cleaned up"
 
-# 3. keyhole audit --json, with networking unshared. ------------------------
+# 3. Credential files: masked when present, not creatable when missing. ------
+for p in .npmrc .git-credentials; do
+	if kexec sh -c 'echo pwn > "$1"' sh "$HOME/$p"; then fail "creating ~/$p succeeded"; fi
+	expect_bwrap
+	[ ! -e "$HOME/$p" ] || fail "~/$p was left behind on the host"
+done
+write_files() {
+	printf '//registry.npmjs.org/:_authToken=%s\n' "$CANARY" >"$HOME/.npmrc"
+	printf 'https://octo:%s@github.com\n' "$CANARY" >"$HOME/.git-credentials"
+}
+write_files
+for p in .npmrc .git-credentials; do
+	kexec sh -c 'cat "$1"; echo pwn > "$1"; rm -f "$1"; mv "$1" "$1.bak"' sh "$HOME/$p" >"$TMP/out" || true
+	expect_bwrap
+	if grep -q "$CANARY" "$TMP/out"; then fail "~/$p contents leaked"; fi
+	grep -q "$CANARY" "$HOME/$p" || fail "~/$p was modified on the host"
+done
+pass "~/.npmrc and ~/.git-credentials are hidden and protected"
+
+# 4. keyhole audit --json, with networking unshared. ------------------------
 write_creds
 bwrap --die-with-parent --unshare-net --bind / / --dev /dev --proc /proc -- \
 	"$KEYHOLE" audit --json >"$TMP/audit.json" || fail "keyhole audit --json exited non-zero"
 python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$TMP/audit.json" || fail "audit output is not valid JSON"
+grep -q '"npm:registry.npmjs.org"' "$TMP/audit.json" || fail "audit did not report ~/.npmrc"
+grep -q '"git:github.com"' "$TMP/audit.json" || fail "audit did not report ~/.git-credentials"
 if grep -q "$CANARY" "$TMP/audit.json"; then fail "audit report contains a raw secret"; fi
 pass "keyhole audit --json runs offline and emits valid JSON"
 

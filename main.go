@@ -65,8 +65,8 @@ const execUsage = `Usage: keyhole exec [flags] -- <command...>
 
 Runs <command> with ephemeral credentials in a mode-0700 session dir that is
 removed on exit. Ambient AWS/Kubernetes/GitHub/GCP credential env vars are
-stripped and ~/.aws, ~/.kube, ~/.ssh, ~/.config/gcloud and ~/.config/gh are
-hidden by sandbox-exec (macOS) or bubblewrap (Linux) where available.
+stripped and ~/.aws, ~/.kube, ~/.ssh, ~/.config/gcloud, ~/.config/gh, ~/.npmrc
+and ~/.git-credentials are hidden by sandbox-exec (macOS) or bubblewrap (Linux) where available.
 
 Defaults are read from .keyhole.json in the current directory, else
 ~/.config/keyhole/config.json; explicit flags override them.

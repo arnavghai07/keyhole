@@ -43,7 +43,7 @@ type SandboxResult struct {
 }
 
 // defaultDenyPaths returns the ambient credential stores to hide: the
-// well-known home dirs plus any custom locations named by the ambient env.
+// well-known home dirs and files plus any custom locations named by the ambient env.
 // files marks the paths that name a single file (credential files and
 // kubeconfigs) rather than a config directory.
 func defaultDenyPaths(home string, ambient []string) (paths []string, files map[string]bool) {
@@ -61,6 +61,9 @@ func defaultDenyPaths(home string, ambient []string) (paths []string, files map[
 	var cands []cand
 	for _, d := range dirs {
 		cands = append(cands, cand{d, false})
+	}
+	for _, f := range []string{".npmrc", ".git-credentials"} {
+		cands = append(cands, cand{filepath.Join(home, f), true})
 	}
 	for _, k := range []string{"AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "GH_CONFIG_DIR", "CLOUDSDK_CONFIG"} {
 		if v := lookupEnv(ambient, k); v != "" {

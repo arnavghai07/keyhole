@@ -512,6 +512,7 @@ func TestSeatbeltProfile(t *testing.T) {
 		WorkDir:    "/Users/me",
 		DenyPaths: []string{
 			"/Users/me/.aws", "/Users/me/.kube", "/Users/me/.ssh", "/Users/me/.config/gcloud", "/Users/me/.config/gh",
+			"/Users/me/.npmrc", "/Users/me/.git-credentials",
 			"/Users/me/kc/a.yaml", "/etc/kube/b.yaml", `/Users/me/odd "dir"/cfg`,
 		},
 	}
@@ -520,7 +521,7 @@ func TestSeatbeltProfile(t *testing.T) {
 	if !strings.HasPrefix(p, "(version 1)\n(allow default)\n") {
 		t.Errorf("profile header:\n%s", p)
 	}
-	for _, sub := range []string{".aws", ".kube", ".ssh", ".config/gcloud", ".config/gh"} {
+	for _, sub := range []string{".aws", ".kube", ".ssh", ".config/gcloud", ".config/gh", ".npmrc", ".git-credentials"} {
 		want := `(subpath "/Users/me/` + sub + `")`
 		if !strings.Contains(p, want) {
 			t.Errorf("missing deny for %s:\n%s", want, p)
@@ -556,18 +557,19 @@ func TestDefaultDenyPaths(t *testing.T) {
 	want := []string{
 		filepath.Join(home, ".aws"), filepath.Join(home, ".kube"), filepath.Join(home, ".ssh"),
 		filepath.Join(home, ".config", "gcloud"), filepath.Join(home, ".config", "gh"),
+		filepath.Join(home, ".npmrc"), filepath.Join(home, ".git-credentials"),
 		filepath.Join(other, "creds"), filepath.Join(home, ".aws", "config"), kcA, kcB,
 	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("defaultDenyPaths:\n got %v\nwant %v", got, want)
 	}
-	for _, p := range []string{filepath.Join(other, "creds"), filepath.Join(home, ".aws", "config"), kcA, kcB} {
+	for _, p := range []string{filepath.Join(home, ".npmrc"), filepath.Join(home, ".git-credentials"), filepath.Join(other, "creds"), filepath.Join(home, ".aws", "config"), kcA, kcB} {
 		if !files[p] {
 			t.Errorf("%s names a file and must be hinted as one", p)
 		}
 	}
-	if files[filepath.Join(home, ".aws")] || len(files) != 4 {
-		t.Errorf("only the env-named credential files are files: %v", files)
+	if files[filepath.Join(home, ".aws")] || len(files) != 6 {
+		t.Errorf("only .npmrc, .git-credentials and the env-named files are files: %v", files)
 	}
 	if w := workDirWarning(SandboxConfig{WorkDir: filepath.Join(home, ".kube", "x"), DenyPaths: got}); len(w) != 1 {
 		t.Errorf("expected a warning for a working dir inside ~/.kube, got %v", w)
@@ -754,6 +756,42 @@ func TestPlanBwrapMountsSymlinkedAndMissing(t *testing.T) {
 	}
 	if hasArg(BwrapArgs(SandboxConfig{}, nil, "/e", -1, []string{"x"}), "--seccomp") {
 		t.Error("no seccomp fd => no --seccomp")
+	}
+}
+
+// ~/.npmrc and ~/.git-credentials are files: they must be masked with
+// /dev/null, never with a directory, whether they exist, are dotfiles links or
+// are missing.
+func TestDefaultFileStoresAreMaskedAsFiles(t *testing.T) {
+	home := t.TempDir()
+	npmrc, gitCreds := filepath.Join(home, ".npmrc"), filepath.Join(home, ".git-credentials")
+	dotfile := filepath.Join(home, "dotfiles", "npmrc")
+	paths, hints := defaultDenyPaths(home, nil)
+	cfg := SandboxConfig{DenyPaths: paths, FileHints: hints}
+
+	for _, tc := range []struct {
+		name string
+		fsys *fakeFS
+		want []bwrapMount
+	}{
+		{"existing", newFakeFS().file(npmrc, gitCreds), []bwrapMount{{Target: npmrc}, {Target: gitCreds}}},
+		{"symlinked", newFakeFS().file(dotfile, gitCreds).link(npmrc, dotfile), []bwrapMount{{Target: dotfile}, {Target: gitCreds}}},
+		{"missing", newFakeFS().dir(home), []bwrapMount{{Target: npmrc, Create: true}, {Target: gitCreds, Create: true}}},
+	} {
+		mounts := planBwrapMounts(cfg, tc.fsys)
+		args := strings.Join(BwrapArgs(cfg, mounts, "/s/empty", -1, []string{"x"}), " ")
+		for _, w := range tc.want {
+			found := false
+			for _, m := range mounts {
+				found = found || m == w
+			}
+			if !found {
+				t.Errorf("%s: no mount %+v in %+v", tc.name, w, mounts)
+			}
+			if !strings.Contains(args, "--ro-bind /dev/null "+w.Target) {
+				t.Errorf("%s: %s is not covered by /dev/null:\n%s", tc.name, w.Target, args)
+			}
+		}
 	}
 }
 

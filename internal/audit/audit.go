@@ -101,6 +101,8 @@ func Run(e Env) []Finding {
 	out = append(out, CheckGitHub(e)...)
 	out = append(out, CheckGCloud(e)...)
 	out = append(out, CheckSSH(e)...)
+	out = append(out, CheckNPM(e)...)
+	out = append(out, CheckGitCredentials(e)...)
 	out = append(out, CheckTranscripts(e)...)
 	out = append(out, CheckWorkspaceEnv(e)...)
 	SortFindings(out)
