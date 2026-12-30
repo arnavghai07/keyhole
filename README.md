@@ -4,6 +4,8 @@
 
 Zero-dependency CLI that audits the credentials and secrets AI coding agents (Claude Code, Cursor, Codex) inherit from your machine, and runs them in an OS sandbox with short-lived, read-only credentials.
 
+![Terminal demo: keyhole audit lists exposed credentials with values masked, keyhole doctor checks the sandbox, and a command run with keyhole exec sees no AWS key, GitHub token or SSH key](docs/demo.gif)
+
 ## Installation
 
 **1. With Go** (1.27+):
